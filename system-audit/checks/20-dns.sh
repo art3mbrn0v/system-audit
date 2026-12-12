@@ -68,4 +68,4 @@ section_dns() {
     fi
 }
 
-register_section dns "DNS Resolvers, Encrypted DNS (DoH/DoT) & /etc/hosts" section_dns
+register_section dns "DNS Resolvers, Encrypted DNS (DoH/DoT) & /etc/hosts" section_dns "DNS"

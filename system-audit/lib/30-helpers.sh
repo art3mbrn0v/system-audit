@@ -73,7 +73,7 @@ scan_find() {
 # slow_scan NAME: false (with a note) in --quick mode, which skips the slow external scanners
 slow_scan() {
     [[ "$QUICK_MODE" == true ]] || return 0
-    echo -e "${DIM}  ${1}: skipped (--quick).${NC}"
+    log_skip "${1}: skipped (--quick)."
     return 1
 }
 
@@ -121,5 +121,114 @@ restart_service() {   # restart_service UNIT [REASON]
     else
         log_warn "Failed to restart service '${service}'."
         return 1
+    fi
+}
+
+# promisc_interfaces: "NAME capture|bridge-port" for every interface in promiscuous mode.
+# Uses the promiscuity COUNTER (ip -d): packet sniffers (tcpdump, libpcap) raise it without
+# setting the PROMISC flag that plain 'ip link' shows. Bridge ports (VM taps, container veths)
+# need promiscuous mode to forward traffic, so they are labeled separately.
+promisc_interfaces() {
+    local name count
+    while read -r name count; do
+        [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]] || continue
+        if [[ -e "/sys/class/net/${name}/brport" ]]; then echo "${name} bridge-port"; else echo "${name} capture"; fi
+    done < <(ip -d -o link show 2>/dev/null \
+        | awk '{n = $2; sub(/:$/, "", n); sub(/@.*/, "", n); for (i = 3; i < NF; i++) if ($i == "promiscuity") print n, $(i + 1)}')
+}
+
+# Background jobs: slow scanners started before the sections and collected later, so the
+# other checks run meanwhile. Output goes to $WORK_DIR; on_exit stops what is still running.
+declare -A BG_PIDS=() BG_STARTED=()
+bg_start() {   # bg_start NAME CMD...
+    local name=$1
+    shift
+    nice -n 10 "$@" > "$WORK_DIR/bg-${name}.out" 2> "$WORK_DIR/bg-${name}.err" < /dev/null &
+    BG_PIDS[$name]=$!
+    BG_STARTED[$name]=$SECONDS
+}
+bg_running() { [[ -n "${BG_PIDS[$1]:-}" ]]; }
+# bg_wait NAME: wait for the job to finish and return its exit code. Must run in the main
+# shell, not in $(...): a subshell is not the job's parent and its 'wait' returns at once.
+bg_wait() {
+    local name=$1 pid rc
+    bg_running "$name" || return 127
+    pid=${BG_PIDS[$name]}
+    if kill -0 "$pid" 2>/dev/null; then
+        note "${name} has been running in the background for $(format_duration $(( SECONDS - BG_STARTED[$name] )))."
+    fi
+    with_spinner "Waiting for ${name}" wait "$pid" 2>/dev/null
+    rc=$?
+    unset 'BG_PIDS[$name]'
+    return "$rc"
+}
+bg_output() { cat "$WORK_DIR/bg-${1}.out" 2>/dev/null; }
+bg_errors() { cat "$WORK_DIR/bg-${1}.err" 2>/dev/null; }
+bg_stop_all() {
+    local pid
+    for pid in "${BG_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null
+    done
+}
+
+# nft_filters_input RULESET: the nftables ruleset filters inbound traffic - a chain on the
+# input hook with a drop policy or with drop/reject rules. Docker and libvirt add tables of
+# their own, which do NOT filter what reaches the host.
+nft_filters_input() {
+    awk '
+        /^[[:space:]]*chain [^ ]+ \{/ { in_chain = 1; input = 0; next }
+        in_chain && /hook input/      { input = 1; if (/policy drop/) found = 1; next }
+        in_chain && /^[[:space:]]*\}/ { in_chain = 0; input = 0; next }
+        in_chain && input && /(^|[[:space:]])(drop|reject)([[:space:];]|$)/ { found = 1 }
+        END { exit !found }' <<< "$1"
+}
+
+# A host firewall that filters inbound traffic and that users rely on (ufw / firewalld)
+host_firewall_frontend() {
+    if have ufw && matches '^Status: active' "$(ufw status 2>/dev/null)"; then
+        echo ufw
+    elif have firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null)" == running ]]; then
+        echo firewalld
+    fi
+}
+
+# socket_scope ADDRESS PORT BRIDGE_IFACES BRIDGE_IPS: who can reach a listening socket
+#   Localhost | Link-local | Multicast | VM-bridge | Public
+socket_scope() {
+    local addr=$1 port=$2 bridge_ifaces=$3 bridge_ips=$4 bare
+    bare=$(tr -d '[]' <<< "${addr%%\%*}")
+    if [[ "$bare" =~ ^127\. || "$bare" == "::1" ]]; then
+        echo Localhost
+    elif [[ "$bare" =~ ^(22[4-9]|23[0-9])\. || "$bare" =~ ^[fF][fF][0-9a-fA-F]{2}: ]]; then
+        echo Multicast   # group membership for receiving (mDNS, SSDP), not a reachable service
+    elif [[ "$addr" == *%* || "$bare" =~ ^[fF][eE]80: ]] && [[ "$port" =~ ^(546|68)$ ]]; then
+        echo Link-local  # DHCP client
+    elif { [[ "$addr" == *%* ]] && grep -qxF "${addr##*%}" <<< "$bridge_ifaces"; } \
+         || { [[ -n "$bridge_ips" ]] && grep -qxF "$bare" <<< "$bridge_ips"; }; then
+        echo VM-bridge
+    else
+        echo Public
+    fi
+}
+
+# Mount points of removable or external media (USB, SD cards, /media, /run/media, /mnt)
+is_external_mount() { [[ "$1" =~ ^/(media|run/media|mnt)(/|$) ]]; }
+
+# newest_installed_kernel: highest kernel release that has an image in /boot
+newest_installed_kernel() {
+    find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' 2>/dev/null | sed 's/^vmlinuz-//' \
+        | grep -vE 'rescue|\.old$' | sort -V | tail -n 1
+}
+
+# user_gsettings USER HOME SCHEMA KEY: a desktop setting of USER. dconf reads its database
+# file directly, so no session bus is needed.
+user_gsettings() {
+    local user=$1 home=$2
+    shift 2
+    if [[ "$(id -un)" == "$user" ]]; then
+        env -u DBUS_SESSION_BUS_ADDRESS HOME="$home" gsettings get "$@" 2>/dev/null
+    elif have runuser; then
+        runuser -u "$user" -- env -u DBUS_SESSION_BUS_ADDRESS HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+            gsettings get "$@" 2>/dev/null
     fi
 }

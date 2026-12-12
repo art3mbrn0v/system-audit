@@ -75,17 +75,19 @@ audit_temp_and_home_dirs() {
         log_pass "Sticky bit set on /tmp, /var/tmp and /dev/shm."
     fi
 
-    local user uid home shell dot dot_path mode loose=()
+    local user uid home shell dot dot_path mode loose=() loose_paths=()
     while IFS=: read -r user uid home shell; do
         for dot in .ssh .gnupg .aws .kube .docker .config/gcloud; do
             dot_path="$home/$dot"
             [[ -d "$dot_path" ]] || continue
             mode=$(file_mode "$dot_path")
-            mode_has "$mode" 077 && loose+=("${dot_path} (mode ${mode}, $(stat -c %U:%G "$dot_path" 2>/dev/null))")
+            mode_has "$mode" 077 || continue
+            loose+=("${dot_path} (mode ${mode}, $(stat -c %U:%G "$dot_path" 2>/dev/null))")
+            loose_paths+=("$dot_path")
         done
     done < <(human_accounts)
     if [[ ${#loose[@]} -gt 0 ]]; then
-        log_warn "Sensitive dot-folders accessible to group/others (recommended: chmod 700):" "${loose[@]}"
+        log_warn --fix "chmod 700 ${loose_paths[*]}" "Sensitive dot-folders accessible to group/others:" "${loose[@]}"
     else
         log_pass "Sensitive dot-folders (.ssh, .gnupg, .aws, .kube, .docker, gcloud) are private."
     fi
@@ -102,7 +104,7 @@ audit_world_writable_dirs() {
 
     no_sticky=$(while read -r d; do [[ -n "$d" && ! -k "$d" ]] && echo "$d (mode $(file_mode "$d"))"; done <<< "$dirs")
     sticky_count=$(( $(count_lines "$dirs") - $(count_lines "$no_sticky") ))
-    echo "  World-writable directories with sticky bit: ${sticky_count} (+ ${private_count} systemd PrivateTmp)"
+    note "World-writable directories with sticky bit: ${sticky_count} (+ ${private_count} systemd PrivateTmp)"
     if [[ -n "$no_sticky" ]]; then
         log_crit "World-writable directories WITHOUT sticky bit (any user can delete or replace others' files):" "$no_sticky"
     else
@@ -114,12 +116,11 @@ audit_package_integrity() {
     subsection "System Binary Integrity (debsums / rpm -V)"
     slow_scan "Package checksum verification" || return 0
     if have debsums; then
-        echo "Running debsums integrity verification on system packages..."
         # stdout = files whose checksum really differs; stderr = "missing file" notes.
         # Missing files (e.g. docker-desktop's /DEBIAN/*, Papirus icons) are NOT modifications.
         local changed missing core other
         local core_re='^/(usr/)?(bin|sbin|lib|lib64|libexec)/|^/usr/lib/|^/boot/'
-        changed=$(debsums -c 2>"$WORK_DIR/debsums.err")
+        changed=$(with_spinner "debsums: verifying package checksums" debsums -c 2>"$WORK_DIR/debsums.err")
         missing=$(grep -c 'missing file' "$WORK_DIR/debsums.err" 2>/dev/null)
         core=$(grep -E "$core_re" <<< "$changed")
         other=$(grep -vE "$core_re" <<< "$changed" | sed '/^$/d')
@@ -136,7 +137,7 @@ audit_package_integrity() {
             log_pass "RPM core binary checksums verified."
         fi
     else
-        echo -e "${YELLOW}debsums/rpm not available for binary checksum verification.${NC}"
+        note "debsums/rpm not available for binary checksum verification."
     fi
 }
 
@@ -146,7 +147,7 @@ audit_rotated_logs() {
     # "size path" of rotated/compressed archives
     listing=$(find /var/log -type f \( -name "*.gz" -o -name "*.1" -o -name "*.old" \) -size +0 -printf '%s %p\n' 2>/dev/null)
     if [[ -z "$listing" ]]; then
-        echo "No rotated log archives in /var/log."
+        note "No rotated log archives in /var/log."
         return 0
     fi
     count=$(count_lines "$listing")
@@ -214,4 +215,4 @@ section_filesystem() {
     audit_orphaned_files
 }
 
-register_section files "Filesystem Permissions, Integrity & Temporary Directories" section_filesystem
+register_section files "Filesystem Permissions, Integrity & Temporary Directories" section_filesystem "Filesystem"

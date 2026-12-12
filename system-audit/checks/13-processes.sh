@@ -1,5 +1,9 @@
 # Running processes: malware indicators and resource usage.
 
+# Command lines of reverse / bind shells: a shell wired to /dev/tcp, netcat or socat executing a
+# program, interpreters opening a socket and spawning a shell or pty
+REVERSE_SHELL_RE='/dev/(tcp|udp)/|(^|[ /])(nc|ncat|netcat)(\.[a-z]+)? .*-(e|c) |socat .*(exec|system):|python[0-9.]* .*-c .*(socket|pty\.spawn)|perl .*-e .*socket|php .*-r .*(fsockopen|socket)|ruby .*-rsocket|mkfifo .*\| *(nc|ncat|netcat) '
+
 section_processes() {
     # One snapshot for all pattern checks (without the audit's own processes)
     local snapshot
@@ -27,7 +31,9 @@ section_processes() {
         log_pass "No known miner or mass-scanner processes."
     fi
 
-    hits=$(grep -Ei "nc -e|nc\.openbsd -e|bash -i|sh -i|python.*socket|perl.*socket|php -r.*socket" <<< "$snapshot")
+    # Shell bound to a network socket. A bare "bash -i" is an ordinary interactive shell and
+    # "ssh -i KEY" is a key file, so those alone are not indicators.
+    hits=$(grep -Ei "$REVERSE_SHELL_RE" <<< "$snapshot")
     if [[ -n "$hits" ]]; then
         log_crit "Processes matching reverse-shell patterns:" "$hits"
     else
@@ -65,10 +71,12 @@ section_processes() {
     if [[ -n "$high_cpu" ]]; then
         log_info "Processes using more than 70% CPU right now:" "$high_cpu"
     else
-        echo "  No process uses more than 70% CPU."
+        note "No process uses more than 70% CPU."
     fi
-    echo -e "  ${CYAN}Top 5 processes by memory:${NC}"
-    ps -eo pid,user,%cpu,%mem,comm --sort=-%mem | head -n 6 | sed 's/^/  /'
+    step "Top 5 processes by memory:"
+    ps -eo pid,user,%cpu,%mem,rss,comm --sort=-%mem | head -n 6 \
+        | awk 'NR == 1 {printf "  %7s %-10s %5s %5s %8s  %s\n", $1, $2, $3, $4, "RSS", $6; next}
+               {printf "  %7s %-10s %5s %5s %7dM  %s\n", $1, substr($2, 1, 10), $3, $4, $5 / 1024, $6}'
 }
 
-register_section processes "Running Processes: Malware Indicators & Resource Usage" section_processes
+register_section processes "Running Processes: Malware Indicators & Resource Usage" section_processes "Processes"

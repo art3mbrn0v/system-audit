@@ -11,7 +11,7 @@ audit_minikube() {
     done < <(human_accounts)
 
     if [[ "$found" -eq 0 ]]; then
-        echo "No Minikube profiles found."
+        note "No Minikube profiles found."
     elif [[ ${#bad[@]} -gt 0 ]]; then
         log_warn "Minikube PEM files readable by group/others (fix: --fix):" "${bad[@]}"
     else
@@ -48,13 +48,13 @@ audit_ssh_private_keys() {
         created=$(date -d "@${mtime}" +%F)
 
         if [[ "$owner" == "host" ]]; then
-            echo -e "  - Host Key: ${CYAN}${key}${NC} | Created/Modified: ${created} (${age_days} days old)"
+            note "Host key ${key}, modified ${created} (${age_days} days ago)"
         else
             user_keys=$((user_keys + 1))
             if have ssh-keygen && ssh-keygen -y -P "" -f "$key" &>/dev/null; then
                 unprotected+=("${owner}: ${key}")
             else
-                echo -e "  - ${GREEN}Protected SSH Key:${NC} User ${CYAN}${owner}${NC} -> ${key} | Created/Modified: ${created} (${age_days} days old)"
+                printf '  %s%s%s %s: %s %s(passphrase set, modified %s, %d days ago)%s\n' "$GREEN" "$G_DOT" "$NC" "$owner" "$key" "$DIM" "$created" "$age_days" "$NC"
             fi
         fi
         [[ "$age_days" -ge 365 ]] && old+=("${key} (${age_days} days, created ${created})")
@@ -65,7 +65,7 @@ audit_ssh_private_keys() {
         return
     fi
     if [[ ${#unprotected[@]} -gt 0 ]]; then
-        log_crit "SSH private keys WITHOUT a passphrase:" "${unprotected[@]}"
+        log_crit --fix "ssh-keygen -p -f <key>  # adds a passphrase in place" "SSH private keys WITHOUT a passphrase:" "${unprotected[@]}"
     elif [[ "$user_keys" -gt 0 ]]; then
         log_pass "All discovered user SSH private keys (${user_keys}) are protected with passphrases."
     fi
@@ -79,7 +79,7 @@ audit_ssh_private_keys() {
 audit_tls_certificates() {
     subsection "SSL/TLS Certificate Expiration (/etc/ssl, /etc/letsencrypt, /etc/pki, ~/.minikube)"
     if ! have openssl; then
-        echo -e "${YELLOW}openssl command not available for certificate expiration inspection.${NC}"
+        note "openssl is not available: certificate expiry is not checked."
         return
     fi
     local now dir cert enddate end_sec days_left user uid home shell valid=0
@@ -119,9 +119,14 @@ audit_tls_certificates() {
 audit_ssh_certificates() {
     subsection "OpenSSH Certificate Expiration (*-cert.pub)"
     local scert validity certs=()
-    while read -r scert; do certs+=("$scert"); done < <(find /etc/ssh /home /root -name "*-cert.pub" -type f 2>/dev/null)
+    local user uid home shell
+    while read -r scert; do certs+=("$scert"); done < <(
+        find /etc/ssh -maxdepth 1 -name "*-cert.pub" -type f 2>/dev/null
+        while IFS=: read -r user uid home shell; do
+            find "$home/.ssh" -maxdepth 2 -name "*-cert.pub" -type f 2>/dev/null
+        done < <(human_accounts) | sort -u)
     if [[ ${#certs[@]} -eq 0 ]]; then
-        echo "No OpenSSH certificate files (*-cert.pub) found."
+        note "No OpenSSH certificate files (*-cert.pub) found."
         return
     fi
     for scert in "${certs[@]}"; do
@@ -138,4 +143,4 @@ section_keys_and_certs() {
     audit_ssh_certificates
 }
 
-register_section keys "SSH Keys, Minikube & TLS/SSH Certificates" section_keys_and_certs
+register_section keys "SSH Keys, Minikube & TLS/SSH Certificates" section_keys_and_certs "Keys & certificates"

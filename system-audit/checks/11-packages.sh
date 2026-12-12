@@ -51,20 +51,24 @@ audit_kernel_packages() {
         log_pass "Kernel is up to date in the repository."
     fi
 
-    if [[ -f /var/run/reboot-required ]]; then
-        log_warn "Reboot required (/var/run/reboot-required) - updated components are not active yet:" "$(cat /var/run/reboot-required.pkgs 2>/dev/null)"
-    elif [[ "$PKG_MGR" == "dnf" ]]; then
-        local newest
-        newest=$(rpm -q kernel-core --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V | tail -n 1)
-        if [[ -n "$newest" && "$running" != "$newest"* ]]; then
-            log_warn "Reboot required: running kernel ${running} differs from the newest installed ${newest}."
-        fi
+    # Debian does not create /var/run/reboot-required: compare with the newest kernel in /boot
+    local newest
+    newest=$(newest_installed_kernel)
+    if [[ -n "$newest" && "$newest" != "$running" ]] \
+       && [[ "$(printf '%s\n%s\n' "$running" "$newest" | sort -V | tail -n 1)" == "$newest" ]]; then
+        log_warn --fix "systemctl reboot" "Reboot required: a newer kernel is installed but not running (security fixes inactive):" \
+            "running ${running}, installed ${newest}"
+    elif [[ -f /var/run/reboot-required ]]; then
+        log_warn --fix "systemctl reboot" "Reboot required (/var/run/reboot-required) - updated components are not active yet:" \
+            "$(cat /var/run/reboot-required.pkgs 2>/dev/null)"
+    else
+        log_pass "The running kernel is the newest installed one (no reboot pending)."
     fi
 
     local uptime_days
     uptime_days=$(awk '{printf "%d", $1 / 86400}' /proc/uptime 2>/dev/null)
     if [[ "${uptime_days:-0}" -gt 90 ]]; then
-        log_warn "Uptime is ${uptime_days} days: kernel fixes installed since the last boot are not active."
+        log_warn --fix "systemctl reboot" "Uptime is ${uptime_days} days: fixes installed since the last boot are not active."
     fi
 }
 
@@ -85,13 +89,13 @@ audit_recommended_packages() {
         if ! pkg_installed "$pkg"; then
             missing+=("$pkg")
         elif grep -qxF "$pkg" <<< "$upgradable"; then
-            echo -e "  - ${pkg}: installed, ${YELLOW}update available${NC}"
+            printf '  %s%s%s %s %s(update available)%s\n' "$GREEN" "$G_DOT" "$NC" "$pkg" "$YELLOW" "$NC"
         else
-            echo -e "  - ${pkg}: installed"
+            printf '  %s%s%s %s\n' "$GREEN" "$G_DOT" "$NC" "$pkg"
         fi
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
-        log_info "Recommended security packages not installed: ${missing[*]}"
+        log_info --fix "${PKG_MGR} install ${missing[*]}" "Recommended security packages not installed: ${missing[*]}"
     else
         log_pass "All recommended security packages are installed."
     fi
@@ -102,7 +106,8 @@ audit_recommended_packages() {
         if [[ -z "$svcs" ]]; then
             log_pass "needrestart: no service runs outdated binaries/libraries."
         else
-            log_warn "Services still running outdated binaries/libraries after updates (restart them):" "$svcs"
+            log_warn --fix "systemctl restart $(paste -sd' ' <<< "$svcs")  # or: needrestart -r a" \
+                "Services still running outdated binaries/libraries after updates (restart them):" "$svcs"
             if [[ "$AUTO_RESTART_SERVICES" == true ]]; then
                 while read -r svc; do
                     restart_service "$svc" "outdated binary/library after package update"
@@ -146,7 +151,7 @@ audit_held_packages() {
     elif [[ "$count" -gt 0 ]]; then
         log_pass "Held/pinned packages (${count}) are at the repository version."
     else
-        echo "  No held or pinned packages."
+        note "No held or pinned packages."
     fi
 }
 
@@ -157,4 +162,4 @@ section_packages() {
     audit_held_packages
 }
 
-register_section packages "Package Repositories, Kernel & Recommended Security Packages" section_packages
+register_section packages "Package Repositories, Kernel & Recommended Security Packages" section_packages "Packages & kernel"

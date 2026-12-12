@@ -20,9 +20,11 @@ section_updates() {
     if [[ -n "$security" ]]; then
         if [[ "$auto" == true ]]; then
             # unattended-upgrades / dnf-automatic installs these on its next daily run
-            log_warn "Security updates pending; automatic updates will install them, or run the update now:" "$security"
+            log_warn --fix "$([[ "$PKG_MGR" == apt ]] && echo "apt update && apt upgrade" || echo "dnf upgrade --security")" \
+                "Security updates pending; automatic updates will install them, or run the update now:" "$security"
         else
-            log_crit "Security updates pending and NOT installed automatically - known vulnerabilities stay open:" "$security"
+            log_crit --fix "$([[ "$PKG_MGR" == apt ]] && echo "apt update && apt upgrade" || echo "dnf upgrade --security")" \
+                "Security updates pending and NOT installed automatically - known vulnerabilities stay open:" "$security"
         fi
     elif [[ "$total" -gt 0 ]]; then
         log_info "${total} regular (non-security) package update(s) available."
@@ -35,10 +37,11 @@ section_updates() {
         log_pass "Automatic security updates are enabled ($([[ "$PKG_MGR" == apt ]] && echo unattended-upgrades || echo dnf-automatic))."
     else
         case "$PKG_MGR" in
-            apt) log_warn "Automatic security updates are NOT enabled. Install and enable 'unattended-upgrades'." ;;
+            apt) log_warn --fix "apt install unattended-upgrades && dpkg-reconfigure -plow unattended-upgrades" \
+                     "Automatic security updates are NOT enabled." ;;
             dnf) log_warn "Automatic updates are NOT enabled. Configure dnf-automatic (apply_updates = yes) and enable its timer." ;;
         esac
     fi
 }
 
-register_section updates "Pending Package Updates & Automatic Security Updates" section_updates
+register_section updates "Pending Package Updates & Automatic Security Updates" section_updates "Updates"

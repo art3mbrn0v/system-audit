@@ -38,4 +38,4 @@ section_suid() {
     fi
 }
 
-register_section suid "SUID / SGID Executables & World-Writable System Files" section_suid
+register_section suid "SUID / SGID Executables & World-Writable System Files" section_suid "SUID & writable files"

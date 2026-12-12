@@ -25,24 +25,37 @@ audit_time_sync() {
     if [[ "$synced" == true ]]; then
         log_pass "System clock is synchronized via NTP."
     else
-        log_warn "System clock is NOT synchronized with NTP (log timestamps and TLS validation may be wrong)."
+        log_warn --fix "timedatectl set-ntp true" "System clock is NOT synchronized with NTP (log timestamps and TLS validation may be wrong)."
     fi
 }
 
 audit_disk_usage() {
     subsection "Disk Space"
-    local df_out alerts=() fs size avail pct mount
-    df_out=$(df -h -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)
-    echo "$df_out"
+    local df_out alerts=() external=() inodes=() fs size avail pct mount
+    local df_excl=(-x tmpfs -x devtmpfs -x squashfs -x efivarfs -x overlay -x fuse.portal)
+    df_out=$(df -h "${df_excl[@]}" 2>/dev/null)
+    sed 's/^/  /' <<< "$df_out"
     while read -r fs size _ avail pct mount; do
         pct=${pct%\%}
-        [[ "$pct" =~ ^[0-9]+$ && "$pct" -ge 80 ]] && alerts+=("${mount} (${fs}): ${pct}% used, ${avail} free of ${size}")
+        [[ "$pct" =~ ^[0-9]+$ && "$pct" -ge 80 ]] || continue
+        # A full data card or USB disk is housekeeping, a full system filesystem breaks logging and updates
+        if is_external_mount "$mount"; then
+            external+=("${mount} (${fs}): ${pct}% used, ${avail} free of ${size}")
+        else
+            alerts+=("${mount} (${fs}): ${pct}% used, ${avail} free of ${size}")
+        fi
     done < <(tail -n +2 <<< "$df_out")
+    while read -r fs _ _ _ pct mount; do
+        pct=${pct%\%}
+        [[ "$pct" =~ ^[0-9]+$ && "$pct" -ge 90 ]] && inodes+=("${mount} (${fs}): ${pct}% of inodes used")
+    done < <(df -i "${df_excl[@]}" 2>/dev/null | tail -n +2)
     if [[ ${#alerts[@]} -gt 0 ]]; then
-        log_warn "Filesystems at least 80% full:" "${alerts[@]}"
+        log_warn "System filesystems at least 80% full (logs, updates and databases fail when full):" "${alerts[@]}"
     else
-        log_pass "All filesystems have sufficient free space (< 80% used)."
+        log_pass "All system filesystems have sufficient free space (< 80% used)."
     fi
+    [[ ${#external[@]} -gt 0 ]] && log_info "External/removable media almost full:" "${external[@]}"
+    [[ ${#inodes[@]} -gt 0 ]] && log_warn "Filesystems running out of inodes (no new files can be created):" "${inodes[@]}"
 }
 
 audit_failed_units() {
@@ -54,7 +67,7 @@ audit_failed_units() {
         log_pass "No failed systemd units."
         return 0
     fi
-    log_warn "Failed systemd units:" "$failed"
+    log_warn --fix "systemctl status <unit>; journalctl -u <unit> -b" "Failed systemd units:" "$failed"
     if [[ "$AUTO_RESTART_SERVICES" == true ]]; then
         while read -r unit _; do
             [[ -n "$unit" ]] && restart_service "$unit" "recovering failed unit"
@@ -73,7 +86,7 @@ audit_journal_and_packages() {
     if [[ -n "$unneeded" ]]; then
         log_info "Packages no longer needed ($(count_lines "$unneeded")); remove with '${PKG_MGR} autoremove':" "$unneeded"
     elif [[ -n "$PKG_MGR" ]]; then
-        echo "  No unused packages to autoremove."
+        note "No unused packages to autoremove."
     fi
 }
 
@@ -109,7 +122,7 @@ audit_user_caches() {
     done < <(human_accounts)
 
     if [[ ${#found[@]} -eq 0 ]]; then
-        echo "  No user caches larger than 1 MiB."
+        note "No user caches larger than 1 MiB."
     elif [[ "$CLEAN_CACHE" == true ]]; then
         log_pass "Cleaned user caches: $(human_size "$total_bytes") reclaimed." "${found[@]}"
     else
@@ -125,4 +138,4 @@ section_resources() {
     audit_user_caches
 }
 
-register_section resources "System Resources & Optimization Opportunities" section_resources
+register_section resources "System Resources & Optimization Opportunities" section_resources "Resources"

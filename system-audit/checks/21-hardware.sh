@@ -5,12 +5,12 @@ audit_devices() {
     if have lsusb; then
         local usb suspicious
         usb=$(lsusb 2>/dev/null)
-        echo "  USB devices: $(count_lines "$usb")"
-        sed 's/^/    /' <<< "$usb"
+        note "USB devices: $(count_lines "$usb")"
+        sed -E 's/^Bus ([0-9]+) Device ([0-9]+): ID /  \1:\2  /' <<< "$usb"
         suspicious=$(grep -Ei "rubber|ducky|badusb|keysmith|keystroke|wireless[ _]?sniffer|packet[ _]?sniffer|wifi[ _]?pineapple|lan[ _]?turtle|bash[ _]?bunny|pwnagotchi" <<< "$usb")
         [[ -n "$suspicious" ]] && log_crit "USB devices matching known attack-tool names (keystroke injection / sniffing):" "$suspicious"
     fi
-    have lspci && lspci 2>/dev/null | grep -Ei "VGA|Network|Ethernet|Wireless|Thunderbolt|RAID|SATA|NVMe" | head -n 10 | sed 's/^/    /'
+    have lspci && lspci 2>/dev/null | grep -Ei "VGA|Network|Ethernet|Wireless|Thunderbolt|RAID|SATA|NVMe" | head -n 10 | sed 's/^/  /'
 
     have lsblk || return 0
     lsblk -o NAME,SIZE,TYPE,TRAN,RM,MOUNTPOINT 2>/dev/null | sed 's/^/  /'
@@ -35,20 +35,20 @@ audit_devices() {
 audit_bluetooth() {
     subsection "Bluetooth"
     if ! have bluetoothctl; then
-        echo "  bluetoothctl not available."
+        note "bluetoothctl is not available."
         return 0
     fi
     local bt powered discoverable
     bt=$(bluetoothctl show 2>/dev/null)
     if [[ -z "$bt" ]]; then
-        echo "  No Bluetooth controller active."
+        note "No Bluetooth controller is active."
         return 0
     fi
     powered=$(awk '/Powered:/ {print $2; exit}' <<< "$bt")
     discoverable=$(awk '/Discoverable:/ {print $2; exit}' <<< "$bt")
     echo -e "  Powered: ${CYAN}${powered:-unknown}${NC}, discoverable: ${CYAN}${discoverable:-unknown}${NC}"
     if [[ "$discoverable" == "yes" ]]; then
-        log_warn "Bluetooth adapter is discoverable by nearby devices."
+        log_warn --fix "bluetoothctl discoverable off" "Bluetooth adapter is discoverable by nearby devices."
     else
         log_pass "Bluetooth adapter is not discoverable."
     fi
@@ -65,7 +65,7 @@ audit_wifi_and_lan() {
         network=$(ip -4 route show dev "$iface" scope link proto kernel 2>/dev/null | awk '{print $1; exit}')
         echo -e "  Interface ${CYAN}${iface}${NC}, address ${CYAN}${cidr}${NC}, gateway ${CYAN}${gw}${NC}"
     else
-        echo "  No default route."
+        note "No default route."
     fi
 
     if have nmcli; then
@@ -91,18 +91,71 @@ audit_wifi_and_lan() {
     local prefix=${cidr#*/} target="${network:-$cidr}" hosts
     [[ "$prefix" =~ ^[0-9]+$ && "$prefix" -lt 24 ]] && target="${cidr%/*}/24"
     if have nmap && slow_scan "LAN host scan (nmap)"; then
-        echo "  Scanning ${target} for active hosts..."
-        hosts=$(nmap -sn --host-timeout 3s "$target" 2>/dev/null | awk '/Nmap scan report/ {sub(/^Nmap scan report for /, ""); print}')
+        hosts=$(with_spinner "nmap ping scan of ${target}" nmap -sn --host-timeout 3s "$target" 2>/dev/null \
+            | awk '/Nmap scan report/ {sub(/^Nmap scan report for /, ""); print}')
         [[ -n "$hosts" ]] && log_info "Active hosts on the local network ($(count_lines "$hosts")):" "$hosts"
     else
         log_info "Neighbours from the ARP cache:" "$(ip neighbor show 2>/dev/null | grep -v FAILED)"
     fi
 }
 
+# Firmware updates (BIOS/UEFI, SSD, docks ...) from LVFS. Report-only: the metadata is not
+# refreshed here (fwupd-refresh.timer does that; --update-db forces it).
+audit_firmware_updates() {
+    subsection "Firmware Updates (fwupd / LVFS)"
+    if ! have fwupdmgr; then
+        log_info "fwupd is not installed: BIOS/UEFI and device firmware updates are not checked (apt install fwupd)."
+        return 0
+    fi
+    if ! have python3; then
+        note "python3 not found - fwupd JSON output cannot be read."
+        return 0
+    fi
+    local lvfs enabled mtime age_days updates
+    lvfs=$(timeout 30 fwupdmgr get-remotes --json 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    remotes = json.load(sys.stdin).get("Remotes", [])
+except ValueError:
+    sys.exit(1)
+for r in remotes:
+    if r.get("Id") == "lvfs":
+        print(int(bool(r.get("Enabled"))), int(r.get("Mtime") or 0))
+' 2>/dev/null)
+    read -r enabled mtime <<< "$lvfs"
+    if [[ "$enabled" != 1 ]]; then
+        log_info "The LVFS firmware remote is not enabled: firmware updates are not checked (fwupdmgr enable-remote lvfs)."
+        return 0
+    fi
+    age_days=$(( ($(date +%s) - ${mtime:-0}) / 86400 ))
+
+    updates=$(timeout 90 fwupdmgr get-updates --json --no-unreported-check --no-metadata-check --no-remote-check 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    devices = json.load(sys.stdin).get("Devices", [])
+except ValueError:
+    print("ERROR")
+    sys.exit(0)
+for d in devices:
+    releases = d.get("Releases") or [{}]
+    print("%s: %s -> %s" % (d.get("Name", "?"), d.get("Version", "?"), releases[0].get("Version", "?")))
+' 2>/dev/null)
+    if [[ "$updates" == ERROR || -z "$lvfs" ]]; then
+        log_info "fwupd could not be queried for firmware updates (daemon not running?)."
+    elif [[ -n "$updates" ]]; then
+        log_warn "Firmware updates are available (BIOS/UEFI and device firmware often fix security issues; install: fwupdmgr update):" "$updates"
+    elif [[ "$mtime" -eq 0 || "$age_days" -gt 30 ]]; then
+        log_info "No firmware updates found, but the LVFS metadata is $([[ "$mtime" -eq 0 ]] && echo "missing" || echo "${age_days} days old"): run 'fwupdmgr refresh' (or use --update-db)."
+    else
+        log_pass "Firmware is current according to LVFS (metadata ${age_days} day(s) old). Not every vendor publishes its BIOS there."
+    fi
+}
+
 section_hardware_and_lan() {
     audit_devices
+    audit_firmware_updates
     audit_bluetooth
     audit_wifi_and_lan
 }
 
-register_section hardware "Hardware Devices, Wi-Fi Security & Local Network Hosts" section_hardware_and_lan
+register_section hardware "Hardware Devices, Firmware Updates, Wi-Fi Security & Local Network Hosts" section_hardware_and_lan "Hardware & Wi-Fi"

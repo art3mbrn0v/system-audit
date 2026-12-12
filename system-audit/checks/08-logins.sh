@@ -17,17 +17,17 @@ audit_sessions() {
         local sessions
         sessions=$(who 2>/dev/null)
         if [[ -n "$sessions" ]]; then
-            who -H 2>/dev/null
+            who -H 2>/dev/null | sed 's/^/  /'
             matches '^root[[:space:]]' "$sessions" && log_warn "Root account has an active interactive login session."
         else
-            echo "No active interactive login sessions."
+            note "No active interactive login sessions."
         fi
     fi
 
     step "Recent logins (last 10 records):"
     local recent remote
     recent=$(wtmp_log | head -n 10)
-    echo "${recent:-No login records available.}"
+    sed 's/^/  /' <<< "${recent:-No login records available.}"
     remote=$(grep -E '([0-9]{1,3}\.){3}[0-9]{1,3}' <<< "$recent")
     [[ -n "$remote" ]] && log_info "Logins from remote IP addresses:" "$remote"
 }
@@ -42,10 +42,14 @@ audit_unclean_shutdowns() {
         tail_lines=$(journalctl -b "$off" -n 40 -q --no-pager 2>/dev/null)
         [[ -n "$tail_lines" ]] || continue
         matches 'systemd-shutdown|Journal stopped|Reached target .*(Power-Off|Reboot|Halt|Shutdown)' "$tail_lines" && continue
-        unclean+=("boot ${off}: last entry $(tail -n 1 <<< "$tail_lines" | cut -c1-15)")
+        unclean+=("${off}: last entry $(tail -n 1 <<< "$tail_lines" | cut -c1-15)")
     done
-    if [[ ${#unclean[@]} -gt 0 ]]; then
-        log_warn "Previous boot(s) ended without a clean shutdown (freeze / power loss / kernel panic; inspect with journalctl -b <offset> -e):" "${unclean[@]}"
+    # A single freeze or empty battery is a stability note; repeated ones point to a real problem
+    if [[ ${#unclean[@]} -ge 3 ]]; then
+        log_warn --fix "journalctl -b ${unclean[0]%%:*} -e  # replace with each boot offset" \
+            "${#unclean[@]} of the last $(wc -w <<< "$offsets") boots ended without a clean shutdown (freezes, kernel panics or power loss):" "${unclean[@]}"
+    elif [[ ${#unclean[@]} -gt 0 ]]; then
+        log_info "Previous boot(s) ended without a clean shutdown (freeze, empty battery or power loss; inspect with journalctl -b <offset> -e):" "${unclean[@]}"
     elif [[ -n "$offsets" ]]; then
         log_pass "Last $(wc -w <<< "$offsets") boot(s) ended with a clean shutdown/reboot."
     fi
@@ -65,7 +69,7 @@ audit_account_activity() {
             log_pass "No failed logins in the last 24h (btmp)."
         fi
     else
-        echo -e "${DIM}lastb is not installed - failed logins are evaluated from the journal below.${NC}"
+        note "lastb is not installed - failed logins are evaluated from the journal below."
     fi
 
     local user uid home shell entry never=()
@@ -101,7 +105,7 @@ audit_auth_logs() {
         auth_count=$(count_lines "$auth_lines")
         remote_count=$(grep -cE "$remote_re" <<< "$auth_lines")
         top=$(sed -E 's/[0-9]+/N/g' <<< "$auth_lines" | cut -c1-110 | sort | uniq -c | sort -rn | head -n 5)
-        echo -e "Authentication failures (24h): ${CYAN}${auth_count}${NC} (remote/ssh-style: ${CYAN}${remote_count}${NC})"
+        echo -e "  Authentication failures (24h): ${CYAN}${auth_count}${NC} (remote/ssh-style: ${CYAN}${remote_count}${NC})"
 
         if [[ "$remote_count" -gt 20 ]]; then
             log_crit "${remote_count} remote-style authentication failures in 24h - possible brute-force attack." "$top"
@@ -135,16 +139,23 @@ audit_auth_logs() {
         fi
     done
 
-    step "Recent sudo usage:"
-    local sudo_lines=""
-    if [[ -f /var/log/secure ]]; then
-        sudo_lines=$(grep "sudo" /var/log/secure 2>/dev/null | tail -n 10)
-    elif [[ -f /var/log/auth.log ]]; then
-        sudo_lines=$(grep "sudo" /var/log/auth.log 2>/dev/null | tail -n 10)
-    elif have journalctl; then
-        sudo_lines=$(journalctl _COMM=sudo -n 10 --no-pager 2>/dev/null)
+    step "Recent sudo commands (last 7 days):"
+    # Only the command records ("user : TTY=... ; COMMAND=..."), not the session open/close noise
+    local sudo_lines="" src
+    for src in /var/log/secure /var/log/auth.log; do
+        [[ -f "$src" ]] && { sudo_lines=$(grep -h 'sudo.*COMMAND=' "$src" 2>/dev/null); break; }
+    done
+    if [[ -z "$sudo_lines" ]] && have journalctl; then
+        sudo_lines=$(journalctl _COMM=sudo --since "7 days ago" -o short --no-pager 2>/dev/null | grep 'COMMAND=')
     fi
-    echo "${sudo_lines:-No sudo records found.}"
+    if [[ -z "$sudo_lines" ]]; then
+        note "No sudo command records found."
+    else
+        note "$(count_lines "$sudo_lines") sudo command(s) recorded; the last 10:"
+        tail -n 10 <<< "$sudo_lines" \
+            | sed -E 's/^([A-Za-z]{3} +[0-9]+ [0-9:]{8}|[0-9T:.+-]{19,}) .*sudo\[[0-9]+\]: +([^ ]+) : .*COMMAND=(.*)$/\1  \2: \3/' \
+            | cut -c1-$(( TERM_WIDTH - 4 )) | sed 's/^/    /'
+    fi
 }
 
 section_logins() {
@@ -154,4 +165,4 @@ section_logins() {
     audit_auth_logs
 }
 
-register_section logins "User Logins, Sessions, Boots & Authentication Logs" section_logins
+register_section logins "User Logins, Sessions, Boots & Authentication Logs" section_logins "Logins & auth logs"

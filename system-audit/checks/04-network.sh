@@ -1,67 +1,67 @@
 # Network: firewall, listening sockets, connections, VPN, local databases.
 
 audit_firewall() {
-    subsection "Firewall Configuration & Active Rule Audit (UFW / firewalld / nftables / iptables)"
-    local active=false
+    subsection "Firewall: Inbound Filtering (UFW / firewalld / nftables / iptables)"
+    local filtering=() configured_only=()
 
     if have ufw; then
         local ufw_out ufw_default
         ufw_out=$(ufw status verbose 2>/dev/null)
         if [[ "$ufw_out" == *"Status: active"* ]]; then
-            active=true
-            ufw_default=$(grep -i -m1 "Default:" <<< "$ufw_out")
-            echo -e "  UFW Firewall Status: ${GREEN}ACTIVE${NC} (${ufw_default:-Default rules configured})"
+            ufw_default=$(grep -i -m1 "Default:" <<< "$ufw_out" | sed 's/^Default: *//')
+            filtering+=("ufw active (${ufw_default:-default rules})")
         elif [[ -n "$ufw_out" ]]; then
-            echo -e "  UFW Firewall Status: ${YELLOW}INACTIVE${NC}"
+            configured_only+=("ufw installed but inactive")
         fi
     fi
 
     if have firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null)" == "running" ]]; then
-        active=true
-        echo -e "  firewalld Status: ${GREEN}RUNNING${NC} (Active Zone: $(firewall-cmd --get-active-zones 2>/dev/null | head -n 1))"
+        filtering+=("firewalld running (zone: $(firewall-cmd --get-default-zone 2>/dev/null))")
     fi
 
     if have nft; then
-        local nft_rules
+        local nft_rules tables
         nft_rules=$(nft list ruleset 2>/dev/null)
-        if [[ "$nft_rules" == *"table "* ]]; then
-            active=true
-            echo -e "  nftables Status: ${GREEN}ACTIVE${NC} ($(grep -c "chain " <<< "$nft_rules") filtering chain(s))"
+        tables=$(grep -c '^table ' <<< "$nft_rules")
+        if nft_filters_input "$nft_rules"; then
+            filtering+=("nftables input filtering (${tables} tables)")
+        elif [[ "$tables" -gt 0 ]]; then
+            # Docker / libvirt tables NAT and forward traffic; they do not protect the host
+            configured_only+=("nftables: ${tables} table(s), none filters inbound traffic (Docker/libvirt NAT only)")
         fi
     fi
 
     if have iptables; then
-        local ipt_rules input_pol rule_count
-        ipt_rules=$(iptables -L -n -v 2>/dev/null)
-        if [[ -n "$ipt_rules" ]]; then
-            # "Chain INPUT (policy DROP 0 packets, 0 bytes)"
-            input_pol=$(grep -m1 "^Chain INPUT" <<< "$ipt_rules" | grep -oE 'policy [A-Z]+' | awk '{print $2}')
-            rule_count=$(grep -cE '^[[:space:]]*[0-9]+' <<< "$ipt_rules")
-            echo -e "  iptables IPv4 INPUT Policy : ${CYAN}${input_pol:-UNKNOWN}${NC} (${rule_count} rules)"
-            if [[ "$input_pol" == "DROP" || "$input_pol" == "REJECT" ]]; then
-                active=true
-            elif [[ "$rule_count" -gt 0 ]]; then
-                # Rules exist but the default INPUT policy is ACCEPT: configured, not necessarily protective
-                active=true
-                log_warn "iptables has ${rule_count} rule(s), but the INPUT policy is ${input_pol:-UNKNOWN}; verify that the rules really restrict inbound traffic."
-            fi
+        local input_pol rule_count chain
+        chain=$(iptables -S INPUT 2>/dev/null)
+        input_pol=$(awk '$1 == "-P" {print $3; exit}' <<< "$chain")
+        rule_count=$(grep -c '^-A INPUT' <<< "$chain")
+        if [[ "$input_pol" == "DROP" ]] || matches '-j (DROP|REJECT)' "$chain"; then
+            filtering+=("iptables INPUT policy ${input_pol:-?} (${rule_count} rules)")
+        elif [[ "$rule_count" -gt 0 ]]; then
+            configured_only+=("iptables INPUT policy ${input_pol:-?} with ${rule_count} rule(s), none drops traffic")
         fi
     fi
 
-    if [[ "$active" == true ]]; then
-        log_pass "Active packet filtering firewall verified."
+    local line
+    for line in "${filtering[@]}"; do printf '  %s%s%s %s\n' "$GREEN" "$G_DOT" "$NC" "$line"; done
+    for line in "${configured_only[@]}"; do printf '  %s%s %s%s\n' "$DIM" "$G_DOT" "$line" "$NC"; done
+
+    if [[ ${#filtering[@]} -gt 0 ]]; then
+        log_pass "Inbound traffic is filtered by a host firewall."
     else
-        log_crit "NO ACTIVE FIREWALL: no ufw/firewalld/nftables/iptables filtering found - all inbound connections are unfiltered."
+        log_crit --fix "apt install ufw && ufw default deny incoming && ufw enable" \
+            "NO ACTIVE FIREWALL: nothing filters inbound connections to this host."
     fi
 }
 
 audit_listening_sockets() {
-    subsection "Open Listening TCP/UDP Ports & Associated Processes (ss -tulpn)"
+    subsection "Listening TCP/UDP Ports & Their Processes (ss -tulpn)"
     have ss || return 0
     local ss_output
-    ss_output=$(ss -tulpn 2>/dev/null)
-    if [[ $(count_lines "$ss_output") -le 1 ]]; then
-        log_pass "No active listening TCP/UDP sockets found."
+    ss_output=$(ss -tulpnH 2>/dev/null)
+    if [[ -z "$ss_output" ]]; then
+        log_pass "No listening TCP/UDP sockets."
         return 0
     fi
 
@@ -70,70 +70,95 @@ audit_listening_sockets() {
     bridge_ifaces=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(virbr|docker|br-|lxcbr|podman|cni)')
     bridge_ips=$(for bi in $bridge_ifaces; do ip -o addr show dev "$bi" 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'; done)
 
-    local public_count=0 local_count=0 bridge_count=0 risky=()
-    local netid local_addr proc port addr scope proc_name
-    echo -e "  ${CYAN}Active Listening Network Sockets:${NC}"
+    local -A rank=([Public]=1 [VM-bridge]=2 [Link-local]=3 [Multicast]=4 [Localhost]=5) count=()
+    local netid local_addr proc port addr scope proc_name rows=() risky=()
     # Netid State Recv-Q Send-Q Local:Port Peer:Port Process
     while read -r netid _ _ _ local_addr _ proc; do
-        [[ -z "$local_addr" ]] && continue
+        [[ -n "$local_addr" ]] || continue
         port="${local_addr##*:}"
         addr="${local_addr%:*}"
-        proc_name="[Unknown/Root]"
+        proc_name="?"
         [[ "$proc" =~ users:\(\(\"([^\"]+)\" ]] && proc_name="${BASH_REMATCH[1]}"
-        [[ "$proc" =~ pid=([0-9]+) ]] && proc_name+=" (PID: ${BASH_REMATCH[1]})"
+        scope=$(socket_scope "$addr" "$port" "$bridge_ifaces" "$bridge_ips")
+        rows+=("${rank[$scope]}|${netid}|${addr}|${port}|${scope}|${proc_name}")
+        [[ "$scope" == Public ]] || continue
+        case "$port" in
+            21) risky+=("FTP (port 21, cleartext credentials) - ${proc_name}") ;;
+            23) risky+=("Telnet (port 23, cleartext shell) - ${proc_name}") ;;
+            25) risky+=("SMTP (port 25, plaintext mail relay) - ${proc_name}") ;;
+            69) risky+=("TFTP (port 69, unauthenticated file transfer) - ${proc_name}") ;;
+            161|162) risky+=("SNMP (port ${port}, unencrypted management) - ${proc_name}") ;;
+            512|513|514) risky+=("Legacy r-services (port ${port}) - ${proc_name}") ;;
+            3306|5432|6379|27017|11211|9200) risky+=("Database/cache port ${port} on a public interface - ${proc_name}") ;;
+        esac
+    done <<< "$ss_output"
 
-        if [[ "$addr" =~ ^127\. || "$addr" == "[::1]" ]]; then
-            scope="Localhost"
-            local_count=$((local_count + 1))
-        elif [[ "$addr" == *%* || "$addr" =~ ^\[fe80: ]] && [[ "$port" =~ ^(546|68)$ ]]; then
-            # DHCP client bound to a link-local address: not a reachable service
-            scope="Link-local"
-            local_count=$((local_count + 1))
-        elif { [[ "$addr" == *%* ]] && grep -qxF "${addr##*%}" <<< "$bridge_ifaces"; } \
-             || grep -qxF "$(tr -d '[]' <<< "${addr%%\%*}")" <<< "$bridge_ips"; then
-            scope="VM-bridge"
-            bridge_count=$((bridge_count + 1))
-        else
-            scope="Public"
-            public_count=$((public_count + 1))
-            case "$port" in
-                21) risky+=("FTP (port 21, cleartext credentials) - ${proc_name}") ;;
-                23) risky+=("Telnet (port 23, cleartext shell) - ${proc_name}") ;;
-                25) risky+=("SMTP (port 25, plaintext mail relay) - ${proc_name}") ;;
-                69) risky+=("TFTP (port 69, unauthenticated file transfer) - ${proc_name}") ;;
-                161|162) risky+=("SNMP (port ${port}, unencrypted management) - ${proc_name}") ;;
-                512|513|514) risky+=("Legacy r-services (port ${port}) - ${proc_name}") ;;
-                3306|5432|6379|27017|11211|9200) risky+=("Database/cache port ${port} on a public interface - ${proc_name}") ;;
-            esac
-        fi
-        printf "    - %-5s | %-20s | Port %-5s | Scope: %-10s | Process: %s\n" "$netid" "$addr" "$port" "$scope" "$proc_name"
-    done < <(tail -n +2 <<< "$ss_output")
+    # One row per distinct socket (several threads/processes often share one), public first
+    local row style
+    mapfile -t rows < <(printf '%s\n' "${rows[@]}" | sort -t'|' -k1,1n -k6,6 -k4,4n -u)
+    printf '  %s%-5s %-28s %-6s %-11s %s%s\n' "$DIM" "Proto" "Address" "Port" "Scope" "Process" "$NC"
+    for row in "${rows[@]}"; do
+        IFS='|' read -r _ netid addr port scope proc_name <<< "$row"
+        count[$scope]=$(( ${count[$scope]:-0} + 1 ))
+        case "$scope" in
+            Public)              style=$YELLOW ;;
+            Localhost|Multicast) style=$DIM ;;
+            *)                   style="" ;;
+        esac
+        printf '  %s%-5s %-28s %-6s %-11s %s%s\n' "$style" "$netid" "${addr:0:28}" "$port" "$scope" "$proc_name" "${style:+$NC}"
+    done
 
-    log_pass "Listening sockets: ${public_count} on all/public interfaces, ${bridge_count} VM/container-bridge-only, ${local_count} localhost-only."
+    log_pass "Listening sockets: ${count[Public]:-0} reachable from the network, ${count[VM-bridge]:-0} VM/container-bridge-only, ${count[Localhost]:-0} localhost-only, ${count[Multicast]:-0} multicast receivers."
     [[ ${#risky[@]} -gt 0 ]] && log_crit "Risky / unencrypted services listening on public interfaces:" "${risky[@]}"
 
     if matches ':5355[[:space:]].*systemd-resolve' "$ss_output"; then
-        log_warn "LLMNR (UDP/TCP 5355) is active in systemd-resolved. Disable with LLMNR=no in /etc/systemd/resolved.conf.d/ unless needed."
+        log_warn --fix "printf '[Resolve]\nLLMNR=no\n' > /etc/systemd/resolved.conf.d/no-llmnr.conf && systemctl restart systemd-resolved" \
+            "LLMNR (UDP/TCP 5355) is active in systemd-resolved: other hosts on the LAN can spoof name answers."
     fi
     if matches ':5353[[:space:]].*avahi' "$ss_output"; then
-        log_warn "avahi-daemon (mDNS, UDP 5353) is listening. Disable it if you do not need network printers / Chromecast / .local discovery."
+        log_warn --fix "systemctl disable --now avahi-daemon.socket avahi-daemon.service" \
+            "avahi-daemon (mDNS, UDP 5353) is listening. Disable it if you do not need network printers / Chromecast / .local discovery."
     fi
     if matches ':(500|4500)[[:space:]].*charon' "$ss_output"; then
         log_info "strongSwan (charon) listens on IKE ports 500/4500. Expected if you use IPsec/IKEv2; otherwise: systemctl disable --now strongswan-starter strongswan"
     fi
 }
 
+# Remote ports that ordinary desktop and server software uses
+COMMON_REMOTE_PORTS=" 22 53 80 443 465 587 853 993 995 3478 5222 5228 8080 8443 "
+
 audit_established_connections() {
-    subsection "Active Established Outbound Network Connections"
+    subsection "Established Connections to Other Hosts (per process)"
     have ss || return 0
     local conns
-    conns=$(ss -tunp state established 2>/dev/null | grep -v '127\.0\.0\.1' | grep -v '::1')
-    if [[ $(count_lines "$conns") -gt 1 ]]; then
-        sed 's/^/  /' <<< "$conns"
-        log_pass "Listed $(( $(count_lines "$conns") - 1 )) established connection(s) to other hosts."
-    else
-        log_pass "No established connections to external hosts."
+    # Netid Recv-Q Send-Q Local:Port Peer:Port Process (state column omitted by the filter)
+    conns=$(ss -tunpH state established 2>/dev/null | awk '$5 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/')
+    if [[ -z "$conns" ]]; then
+        log_pass "No established connections to other hosts."
+        return 0
     fi
+    local summary uncommon
+    # process | connections | distinct peers | remote ports
+    summary=$(awk '
+        { peer = $5; port = peer; sub(/.*:/, "", port); host = peer; sub(/:[^:]*$/, "", host)
+          proc = "?"; if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+          n[proc]++; if (!((proc, host) in seen)) { seen[proc, host] = 1; hosts[proc]++ }
+          if (!((proc, port) in pseen)) { pseen[proc, port] = 1; ports[proc] = ports[proc] (ports[proc] ? "," : "") port } }
+        END { for (p in n) printf "%d|%s|%d|%s\n", n[p], p, hosts[p], ports[p] }' <<< "$conns" | sort -t'|' -k1,1nr)
+    local cnt proc hosts ports
+    printf '  %s%-20s %6s %6s  %s%s\n' "$DIM" "Process" "conns" "hosts" "remote ports" "$NC"
+    while IFS='|' read -r cnt proc hosts ports; do
+        printf '  %-20s %6s %6s  %s\n' "${proc:0:20}" "$cnt" "$hosts" "${ports:0:40}"
+    done < <(head -n 12 <<< "$summary")
+    [[ $(count_lines "$summary") -gt 12 ]] && note "... and $(( $(count_lines "$summary") - 12 )) more processes"
+
+    uncommon=$(awk -v common="$COMMON_REMOTE_PORTS" '
+        { peer = $5; port = peer; sub(/.*:/, "", port)
+          proc = "?"; if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+          if (index(common, " " port " ") == 0 && $1 == "tcp") print proc " -> " peer }' <<< "$conns" | sort -u)
+    log_pass "$(count_lines "$conns") established connection(s) from $(count_lines "$summary") process(es)."
+    [[ -n "$uncommon" ]] && log_info "TCP connections to uncommon remote ports (normally games, chat or dev tools; check unknown ones):" "$uncommon"
+    return 0
 }
 
 audit_vpn() {
@@ -169,13 +194,23 @@ audit_vpn() {
     fi
 }
 
+# db_present LISTEN PORT UNIT...: a server listens on PORT (in the `ss -tuln` text LISTEN) or
+# one of the units is active. An installed client alone is no server to test.
+db_present() {
+    local listen=$1 port=$2 unit
+    shift 2
+    matches ":${port}[[:space:]]" "$listen" && return 0
+    for unit in "$@"; do unit_active "$unit" && return 0; done
+    return 1
+}
+
 # Local database services that accept logins without a password
 audit_databases() {
     subsection "Database Unauthenticated & Passwordless Access Audit"
     local listen detected=0
     listen=$(ss -tuln 2>/dev/null)
 
-    if have mysql || have mariadb || matches ":3306[[:space:]]" "$listen"; then
+    if db_present "$listen" 3306 mariadb mysql mysqld; then
         detected=$((detected + 1))
         local mysql_cmd
         mysql_cmd=$(command -v mysql || command -v mariadb)
@@ -190,9 +225,11 @@ audit_databases() {
         fi
     fi
 
-    if have psql || matches ":5432[[:space:]]" "$listen"; then
+    if db_present "$listen" 5432 postgresql; then
         detected=$((detected + 1))
-        if have psql && PGPASSWORD="" psql -h 127.0.0.1 -U postgres -c "SELECT 1;" &>/dev/null; then
+        if ! have psql; then
+            log_info "PostgreSQL is running; install the psql client to test for passwordless logins."
+        elif PGPASSWORD="" psql -h 127.0.0.1 -U postgres -c "SELECT 1;" &>/dev/null; then
             log_crit "PostgreSQL allows passwordless 'postgres' login over TCP (127.0.0.1)!"
         else
             log_pass "PostgreSQL requires password authentication over TCP."
@@ -202,16 +239,18 @@ audit_databases() {
         [[ -n "$trust_rules" ]] && log_warn "PostgreSQL 'trust' authentication rules (no password):" "$trust_rules"
     fi
 
-    if have redis-cli || matches ":6379[[:space:]]" "$listen"; then
+    if db_present "$listen" 6379 redis-server redis; then
         detected=$((detected + 1))
-        if have redis-cli && [[ "$(redis-cli -h 127.0.0.1 -p 6379 PING 2>/dev/null)" == "PONG" ]]; then
+        if ! have redis-cli; then
+            log_info "Redis is running; install redis-tools to test whether it requires a password."
+        elif [[ "$(redis-cli -h 127.0.0.1 -p 6379 PING 2>/dev/null)" == "PONG" ]]; then
             log_crit "Redis (127.0.0.1:6379) answers without a password!"
         else
             log_pass "Redis requires authentication (requirepass configured)."
         fi
     fi
 
-    if have mongosh || have mongo || matches ":27017[[:space:]]" "$listen"; then
+    if db_present "$listen" 27017 mongod; then
         detected=$((detected + 1))
         local mongo_cmd mongo_out=""
         mongo_cmd=$(command -v mongosh || command -v mongo)
@@ -223,7 +262,7 @@ audit_databases() {
         fi
     fi
 
-    if have memcached || matches ":11211[[:space:]]" "$listen"; then
+    if db_present "$listen" 11211 memcached; then
         detected=$((detected + 1))
         if have nc && [[ -n "$(echo "stats" | nc -w 2 127.0.0.1 11211 2>/dev/null | grep -i "STAT")" ]]; then
             log_warn "Memcached (127.0.0.1:11211) is accessible without authentication."
@@ -232,7 +271,7 @@ audit_databases() {
         fi
     fi
 
-    if matches ":9200[[:space:]]" "$listen"; then
+    if db_present "$listen" 9200 elasticsearch; then
         detected=$((detected + 1))
         local es_out
         es_out=$(curl -s -m 2 http://127.0.0.1:9200/ 2>/dev/null)
@@ -256,4 +295,4 @@ section_network() {
     audit_databases
 }
 
-register_section network "Network Security: Firewall, Listening Ports, Databases & VPN" section_network
+register_section network "Network Security: Firewall, Listening Ports, Databases & VPN" section_network "Network & firewall"

@@ -88,7 +88,8 @@ audit_groups() {
             shadow|disk|kmem) risky+=("${grp}: ${all} (raw disk / password hash access)") ;;
         esac
     done
-    [[ ${#risky[@]} -gt 0 ]] && log_warn "Members of root-equivalent groups:" "${risky[@]}"
+    [[ ${#risky[@]} -gt 0 ]] && log_warn --fix "gpasswd -d <user> <group>  # or use rootless Docker/Podman" \
+        "Members of root-equivalent groups:" "${risky[@]}"
 }
 
 audit_user_privileges() {
@@ -126,7 +127,7 @@ audit_user_privileges() {
 }
 
 fetch_external_password_lists() {
-    echo -e "${YELLOW}--- Weak Password Dictionary Cache (GitHub sources) ---${NC}"
+    step "Weak-password dictionary cache (GitHub sources)"
     mkdir -p "$DICT_CACHE_DIR" 2>/dev/null
     chmod 700 "$DICT_CACHE_DIR" 2>/dev/null
 
@@ -190,42 +191,62 @@ fetch_external_password_lists() {
     echo -e "  Sources: ${downloaded} downloaded, ${skipped} reused from cache, ${failed} failed."
 }
 
+# The dictionary check is CPU-bound (yescrypt) and takes minutes: it starts in the background
+# before the first section, unless the dictionary has to be downloaded first (--refresh-dict)
+start_weak_password_scan() {
+    have python3 && [[ "$QUICK_MODE" != true && "$REFRESH_EXTERNAL_PASSWORDS" != true && -r "${SHADOW_FILE:-/etc/shadow}" ]] || return 0
+    local dict_arg=""
+    [[ "$FETCH_EXTERNAL_PASSWORDS" == true ]] && dict_arg="$DICT_FILE"
+    bg_start weak-passwords timeout 600s python3 -I "${AUDIT_LIB}/weak_passwords.py" "$(hostname 2>/dev/null)" \
+        "$dict_arg" "${SHADOW_FILE:-/etc/shadow}"
+}
+register_prestart accounts start_weak_password_scan
+
 audit_weak_passwords() {
     if ! have python3; then
-        echo -e "${YELLOW}python3 not installed: weak password check skipped.${NC}"
+        note "python3 is not installed: weak password check skipped."
         return 0
     fi
     slow_scan "Weak-password dictionary check" || return 0
-    local dict_arg="" result value rc
-    if [[ "$FETCH_EXTERNAL_PASSWORDS" == true ]]; then
-        fetch_external_password_lists
-        dict_arg="$DICT_FILE"
+    local result rc errors dict_arg=""
+    [[ "$FETCH_EXTERNAL_PASSWORDS" == true ]] && dict_arg="$DICT_FILE"
+    if bg_running weak-passwords; then
+        [[ "$FETCH_EXTERNAL_PASSWORDS" == true && ! -s "$DICT_FILE" ]] \
+            && note "No cached dictionary: only built-in common passwords are tried (download with --refresh-dict)."
+        bg_wait weak-passwords
+        rc=$?
+        result=$(bg_output weak-passwords)
+        errors=$(bg_errors weak-passwords)
+    else
+        [[ "$FETCH_EXTERNAL_PASSWORDS" == true ]] && fetch_external_password_lists
+        result=$(with_spinner "Trying dictionary passwords against the shadow hashes" \
+            timeout 600s python3 -I "${AUDIT_LIB}/weak_passwords.py" "$(hostname 2>/dev/null)" "$dict_arg" \
+            "${SHADOW_FILE:-/etc/shadow}" 2>"$WORK_DIR/weak_passwords.err")
+        rc=$?
+        errors=$(cat "$WORK_DIR/weak_passwords.err" 2>/dev/null)
     fi
-    echo -e "${CYAN}Trying common and dictionary passwords against the shadow hashes...${NC}"
-    result=$(timeout 600s python3 -I "${AUDIT_LIB}/weak_passwords.py" "$(hostname 2>/dev/null)" "$dict_arg" "${SHADOW_FILE:-/etc/shadow}" 2>"$WORK_DIR/weak_passwords.err")
-    rc=$?
     # TOTAL_PASSWORDS is printed last: without it the scan stopped half-way
     if [[ "$rc" -ne 0 ]] || ! matches '^TOTAL_PASSWORDS:' "$result"; then
         log_warn "Weak-password check did not complete ($([[ "$rc" -eq 124 ]] && echo "timeout" || echo "exit code ${rc}")): result unknown." \
-            "$(tail -n 3 "$WORK_DIR/weak_passwords.err" 2>/dev/null)"
+            "$(tail -n 3 <<< "$errors")"
         return 0
     fi
 
+    local value algos weak partial
     value=$(sed -n 's/^DICT_ERR://p' <<< "$result")
-    [[ -n "$value" ]] && echo -e "  ${YELLOW}Could not read ${DICT_FILE}: ${value}${NC}"
-    echo -e "  Passwords tried per account: ${CYAN}$(sed -n 's/^TOTAL_PASSWORDS://p' <<< "$result")${NC}"
-
-    local algos weak partial
+    [[ -n "$value" ]] && note "Could not read ${DICT_FILE}: ${value}"
+    note "Passwords tried per account: $(sed -n 's/^TOTAL_PASSWORDS://p' <<< "$result")"
     algos=$(sed -n 's/^ALGOS://p' <<< "$result")
     if [[ -n "$algos" ]]; then
-        echo -e "  Password hashing algorithms in use: ${CYAN}${algos}${NC}"
-        matches 'MD5|DES' "$algos" && log_warn "Obsolete password hashes (MD5/DES) in /etc/shadow - change those passwords to get yescrypt/SHA-512 hashes." "$algos"
+        note "Password hashing algorithms in use: ${algos}"
+        matches 'MD5|DES' "$algos" && log_warn --fix "passwd <user>  # re-hashes with ENCRYPT_METHOD from /etc/login.defs" \
+            "Obsolete password hashes (MD5/DES) in /etc/shadow - change those passwords to get yescrypt/SHA-512 hashes." "$algos"
     fi
     weak=$(sed -n 's/^WEAK://p' <<< "$result")
     partial=$(sed -n 's/^PARTIAL://p' <<< "$result")
     if [[ -n "$weak" ]]; then
         # The matched password itself is never written into the report
-        log_crit "Accounts with a common / dictionary password (change immediately):" "$weak"
+        log_crit --fix "passwd <user>" "Accounts with a common / dictionary password (change immediately):" "$weak"
     elif matches '^CRYPT_AVAILABLE:0' "$result"; then
         log_warn "Weak-password check could not run: libcrypt is not loadable from python3 (result unknown)."
     elif [[ -n "$partial" ]]; then
@@ -266,7 +287,7 @@ audit_shadow_passwords() {
     else
         log_pass "No active account has an expired password."
     fi
-    [[ ${#no_max[@]} -gt 0 ]] && echo -e "  Accounts without password expiry (normal per NIST SP 800-63B): ${CYAN}${no_max[*]}${NC}"
+    [[ ${#no_max[@]} -gt 0 ]] && note "Accounts without password expiry (normal per NIST SP 800-63B): ${no_max[*]}"
 }
 
 # login_def KEY: value of KEY in /etc/login.defs (empty if unset)
@@ -283,7 +304,8 @@ audit_login_defs() {
     echo -e "  PASS_MAX_DAYS ${CYAN}${max:-99999}${NC}, PASS_MIN_DAYS ${CYAN}${min:-0}${NC}, PASS_WARN_AGE ${CYAN}$(login_def PASS_WARN_AGE)${NC}, UMASK ${CYAN}${umask:-022 (default)}${NC}, ENCRYPT_METHOD ${CYAN}${enc:-YESCRYPT}${NC}"
 
     if [[ "${umask:-022}" =~ ^0?(022|002|000)$ ]]; then
-        log_warn "Default UMASK is ${umask:-022}: new files are readable by group/others. Recommended: 027 or 077 (UMASK in /etc/login.defs)."
+        log_warn --fix "sed -i 's/^UMASK.*/UMASK 027/' /etc/login.defs  # takes effect at the next login" \
+            "Default UMASK is ${umask:-022}: new files are readable by group/others. Recommended: 027 or 077."
     else
         log_pass "Default UMASK is restrictive (${umask})."
     fi
@@ -354,4 +376,4 @@ section_accounts() {
     audit_pam
 }
 
-register_section accounts "User Accounts, Groups, Passwords, Sudoers & PAM" section_accounts
+register_section accounts "User Accounts, Groups, Passwords, Sudoers & PAM" section_accounts "Accounts & passwords"

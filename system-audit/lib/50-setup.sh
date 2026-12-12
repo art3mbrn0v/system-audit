@@ -1,17 +1,22 @@
 # Arguments, section registry, output files, pre-flight and the opt-in changes.
 
 # --- Section registry -----------------------------------------------------------
-SECTIONS=()   # "id|title|function" in run order (filled by checks/*.sh)
+SECTIONS=()   # "id|title|function|short title" in run order (filled by checks/*.sh)
 
-register_section() {   # register_section ID TITLE FUNCTION
-    SECTIONS+=("$1|$2|$3")
+register_section() {   # register_section ID TITLE FUNCTION [SHORT_TITLE]
+    SECTIONS+=("$1|$2|$3|${4:-$2}")
 }
 
+# register_prestart ID FUNCTION: run FUNCTION before the first section when section ID is
+# selected (used to start slow scanners in the background, see bg_start)
+declare -A SECTION_PRESTART=()
+register_prestart() { SECTION_PRESTART[$1]=$2; }
+
 list_sections() {
-    local entry id title fn
+    local entry id title fn _short
     echo "Sections (ids for --only / --skip):"
     for entry in "${SECTIONS[@]}"; do
-        IFS='|' read -r id title fn <<< "$entry"
+        IFS='|' read -r id title fn _short <<< "$entry"
         printf '  %-12s %s\n' "$id" "$title"
     done
 }
@@ -52,6 +57,8 @@ parse_args() {
             --no-dict)          FETCH_EXTERNAL_PASSWORDS=false ;;
             --refresh-dict)     REFRESH_EXTERNAL_PASSWORDS=true ;;
             --quick)            QUICK_MODE=true ;;
+            --no-color)         USE_COLOR=never ;;
+            --color)            USE_COLOR=always ;;
             --report-dir|--only|--skip|--exclude)
                 if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
                     echo "Error: $1 requires a value." >&2
@@ -79,27 +86,52 @@ parse_args() {
 
 require_root() {
     if [[ $EUID -ne 0 ]]; then
-        echo -e "${RED}Error: This script must be run as a privileged user (root or via sudo).${NC}" >&2
+        echo "${RED}Error: the audit must run as root (sudo bash $(basename "$AUDIT_ENTRY") ...).${NC}" >&2
         exit 1
+    fi
+}
+
+# One audit at a time: two runs would fight over scanners, caches and the report directory
+acquire_lock() {
+    have flock || return 0
+    exec 9> "$REPORT_DIR/.audit.lock"
+    if ! flock -n 9; then
+        echo "${RED}Error: another audit is already running (lock: ${REPORT_DIR}/.audit.lock).${NC}" >&2
+        exit 2
     fi
 }
 
 # --- Output files -----------------------------------------------------------------
 setup_output() {
+    local created=false
+    [[ -d "$REPORT_DIR" ]] || created=true
     if ! mkdir -p "$REPORT_DIR" 2>/dev/null; then
         echo -e "${RED}Error: cannot create report directory '${REPORT_DIR}'.${NC}" >&2
         exit 1
     fi
+    if [[ "$created" == true && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        chown "$SUDO_USER": "$REPORT_DIR" 2>/dev/null
+    fi
+    # Reports describe the weak spots of this host: only their owner may list them
+    # (711 keeps a foreign-owned directory traversable for the files chowned to the user)
+    if [[ "$(stat -c %U "$REPORT_DIR" 2>/dev/null)" == "${SUDO_USER:-root}" ]]; then
+        chmod 700 "$REPORT_DIR" 2>/dev/null
+    else
+        chmod 711 "$REPORT_DIR" 2>/dev/null
+    fi
+    acquire_lock
     local stamp
     stamp=$(date +%Y-%m-%d_%H-%M-%S)
     REPORT_FILE="$REPORT_DIR/audit-${stamp}.md"
     LOG_FILE="$REPORT_DIR/audit-${stamp}.log"
+    FINDINGS_FILE="$REPORT_DIR/audit-${stamp}.findings"
     : > "$REPORT_FILE"
     : > "$LOG_FILE"
-    chmod 600 "$REPORT_FILE" "$LOG_FILE"
+    : > "$FINDINGS_FILE"
+    chmod 600 "$REPORT_FILE" "$LOG_FILE" "$FINDINGS_FILE"
     # Let the invoking user read the results without sudo
     if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-        chown "$SUDO_USER": "$REPORT_FILE" "$LOG_FILE" 2>/dev/null
+        chown "$SUDO_USER": "$REPORT_FILE" "$LOG_FILE" "$FINDINGS_FILE" 2>/dev/null
     fi
 
     # Private scratch directory: the ONLY place this script creates temp files
@@ -116,7 +148,8 @@ setup_output() {
 
 on_interrupt() {
     AUDIT_INTERRUPTED=true
-    echo -e "\n${RED}Audit interrupted.${NC}"
+    trap '' INT TERM   # a second Ctrl-C must not cut the summary short
+    printf '\n\n  %sAudit interrupted.%s\n' "$C_CRIT" "$NC"
     print_scorecard
     exit 130
 }
@@ -125,26 +158,31 @@ on_exit() {
     # Close our end of the log pipe and let tee/sed finish before writing the report
     exec >&- 2>&-
     [[ -n "$TEE_PID" ]] && wait "$TEE_PID" 2>/dev/null
+    bg_stop_all
+    [[ -n "$FINDINGS_FILE" ]] && write_findings_file
     [[ -n "$REPORT_FILE" ]] && write_report
     [[ -n "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
 }
 
 print_banner() {
-    echo -e "${CYAN}=====================================================${NC}"
-    echo -e "${CYAN}=== Starting System Security & Optimization Audit ===${NC}"
-    echo -e "${CYAN}=====================================================${NC}"
-    echo -e "Audit Version    : ${CYAN}${VERSION}${NC}"
-    echo -e "Audit Started At : ${CYAN}${AUDIT_START_TIME_STR}${NC}"
-    [[ -n "$ONLY_SECTIONS" ]] && echo -e "Sections (--only): ${CYAN}${ONLY_SECTIONS}${NC}"
-    [[ -n "$SKIP_SECTIONS" ]] && echo -e "Skipped (--skip) : ${CYAN}${SKIP_SECTIONS}${NC}"
-    echo -e "Scan exclusions  : ${DIM}${SCAN_EXCLUDES[*]}${NC}"
+    local width=$TERM_WIDTH
+    printf '%s%s%s\n' "$BOLD$BLUE" "$(repeat_glyph "$G_RULE" "$width")" "$NC"
+    printf '  %sSystem Security & Optimization Audit%s  %sv%s%s\n' "$BOLD" "$NC" "$DIM" "$VERSION" "$NC"
+    printf '%s%s%s\n' "$BOLD$BLUE" "$(repeat_glyph "$G_RULE" "$width")" "$NC"
+    printf '  %-10s %s\n' "Host" "$(hostname 2>/dev/null) ($(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown OS}"), kernel $(uname -r))"
+    printf '  %-10s %s\n' "Started" "$AUDIT_START_TIME_STR"
+    printf '  %-10s %s\n' "Mode" "$(run_mode)"
+    [[ -n "$ONLY_SECTIONS" ]] && printf '  %-10s %s\n' "Only" "$ONLY_SECTIONS"
+    [[ -n "$SKIP_SECTIONS" ]] && printf '  %-10s %s\n' "Skipped" "$SKIP_SECTIONS"
+    printf '  %-10s %s%s%s\n' "Report" "$CYAN" "$REPORT_FILE" "$NC"
+    printf '  %-10s %s%d paths are skipped by filesystem scans (container/VM storage, pseudo filesystems)%s\n' \
+        "Excluded" "$DIM" "${#SCAN_EXCLUDES[@]}" "$NC"
 }
 
 # --- Pre-flight -----------------------------------------------------------------
 install_tool_package() {   # install_tool_package PACKAGE [SERVICE]
     local pkg="$1" service="${2:-}"
-    echo -e "${YELLOW}Installing package '${pkg}' via ${PKG_MGR}...${NC}"
-    if pkg_install "$pkg"; then
+    if with_spinner "Installing ${pkg} via ${PKG_MGR}" pkg_install "$pkg" > /dev/null; then
         log_pass "Package '${pkg}' installed successfully."
         AUDIT_INSTALLED_PKGS["$pkg"]=1
         if [[ "$AUTO_RESTART_SERVICES" == true && -n "$service" ]]; then
@@ -156,8 +194,8 @@ install_tool_package() {   # install_tool_package PACKAGE [SERVICE]
 }
 
 preflight_tools() {
-    echo -e "\n${YELLOW}=== Pre-Flight Security Tools & Dependency Check ===${NC}"
-    local tool found=0 missing=() scanner_pkgs=() pkg
+    printf '\n%s%s%s\n' "$BOLD$BLUE" "$(rule_title "Pre-flight: tools")" "$NC"
+    local tool found=0 missing=() optional=() scanner_pkgs=() pkg
 
     for tool in "${TOOLS_TO_CHECK[@]}"; do
         if command -v "$tool" &>/dev/null; then
@@ -175,6 +213,10 @@ preflight_tools() {
         case "$PKG_MGR:$tool" in
             apt:dnf|apt:rpm|dnf:apt-get|dnf:dpkg-query|dnf:debsums) continue ;;
         esac
+        if [[ "$OPTIONAL_TOOLS" == *" ${tool} "* ]]; then
+            optional+=("$tool")
+            continue
+        fi
         missing+=("$tool")
         case "$tool" in
             clamscan|freshclam) [[ " ${scanner_pkgs[*]} " == *" clamav "* ]] || scanner_pkgs+=("clamav") ;;
@@ -182,12 +224,14 @@ preflight_tools() {
         esac
     done
 
-    echo -e "  [${GREEN}OK${NC}] ${found} of ${#TOOLS_TO_CHECK[@]} tools available (package manager: ${CYAN}${PKG_MGR:-none}${NC})."
-    [[ ${#missing[@]} -gt 0 ]] && echo -e "  [${YELLOW}!${NC}] Not installed: ${YELLOW}${missing[*]}${NC}"
+    printf '  %s[ OK ]%s %d of %d tools available, package manager: %s%s%s\n' "$C_OK" "$NC" \
+        "$found" "${#TOOLS_TO_CHECK[@]}" "$CYAN" "${PKG_MGR:-none}" "$NC"
+    [[ ${#missing[@]} -gt 0 ]] && printf '  %s[MISS]%s %s (their checks are skipped)\n' "$C_WARN" "$NC" "${missing[*]}"
+    [[ ${#optional[@]} -gt 0 ]] && note "Optional, not installed: ${optional[*]}"
 
     if [[ ${#scanner_pkgs[@]} -gt 0 ]]; then
         if [[ "$INSTALL_MISSING_PKGS" == true && -n "$PKG_MGR" ]]; then
-            echo -e "\n${YELLOW}=== Auto-Installing Missing Security Tools ===${NC}"
+            step "Installing missing security tools (--install)"
             for pkg in "${scanner_pkgs[@]}"; do
                 if [[ "$pkg" == "clamav" ]]; then
                     install_tool_package clamav clamav-freshclam
@@ -199,22 +243,17 @@ preflight_tools() {
             for tool in "${missing[@]}"; do
                 command -v "$tool" &>/dev/null && TOOL_FOUND["$tool"]=1
             done
-        else
-            case "$PKG_MGR" in
-                apt) echo -e "  Recommended: ${CYAN}sudo apt install ${scanner_pkgs[*]}${NC} (or run with --install)" ;;
-                dnf) echo -e "  Recommended: ${CYAN}sudo dnf install ${scanner_pkgs[*]}${NC} (or run with --install)" ;;
-            esac
+        elif [[ -n "$PKG_MGR" ]]; then
+            printf '  %s%s install:%s sudo %s install %s  %s(or run with --install)%s\n' "$GREEN" "$G_FIX" "$NC" \
+                "$PKG_MGR" "${scanner_pkgs[*]}" "$DIM" "$NC"
         fi
-    fi
-    if ! have trivy; then
-        echo -e "  ${DIM}trivy is optional and not in the Debian repositories - see https://trivy.dev/latest/getting-started/installation/${NC}"
     fi
 }
 
 # --- Opt-in changes: --fix, --update-db -----------------------------------------
 # Machine-specific fixes from the system runbook (GTK / ALSA / wtmpdb problems seen before)
 apply_runbook_fixes() {
-    echo -e "${YELLOW}--- Applying System Runbook Automatic Permission & System Fixes ---${NC}"
+    step "Runbook fixes (wtmpdb, GTK, ALSA)"
     local fixes=0
 
     # 1. PAM wtmpdb SQLite database permissions (/var/log/wtmp.db -> root:utmp 664)
@@ -255,8 +294,10 @@ apply_runbook_fixes() {
        && ! grep -qs "$std_label" "/etc/udev/rules.d/${alsa_rule}"; then
         echo -e "  - ${YELLOW}System Runbook Sec 2.2:${NC} Creating override /etc/udev/rules.d/${alsa_rule} to fix GOTO label mismatch..."
         mkdir -p /etc/udev/rules.d 2>/dev/null
-        cp "/usr/lib/udev/rules.d/${alsa_rule}" /etc/udev/rules.d/ 2>/dev/null \
-            && sed -i 's/LABEL="alsa_restore_go"/LABEL="alsa_restore_std"/2' "/etc/udev/rules.d/${alsa_rule}" 2>/dev/null
+        # The SECOND line with LABEL="alsa_restore_go" is the one that must be renamed
+        awk '/^LABEL="alsa_restore_go"/ && ++n == 2 {sub(/alsa_restore_go/, "alsa_restore_std")} 1' \
+            "/usr/lib/udev/rules.d/${alsa_rule}" > "$WORK_DIR/${alsa_rule}" 2>/dev/null \
+            && install -m 644 "$WORK_DIR/${alsa_rule}" "/etc/udev/rules.d/${alsa_rule}" 2>/dev/null
         if grep -qs "$std_label" "/etc/udev/rules.d/${alsa_rule}"; then
             have udevadm && udevadm control --reload-rules 2>/dev/null
             log_pass "Created fixed udev rule /etc/udev/rules.d/${alsa_rule} (LABEL=alsa_restore_std)."
@@ -266,11 +307,11 @@ apply_runbook_fixes() {
         fi
     fi
 
-    [[ "$fixes" -gt 0 ]] && echo -e "  ${GREEN}[OK] Applied ${fixes} runbook-based automatic permission/system fix(es).${NC}"
+    [[ "$fixes" -gt 0 ]] && note "Applied ${fixes} runbook fix(es)."
 }
 
 apply_fixes() {
-    echo -e "\n${YELLOW}=== Running in Auto-Fix Mode (--fix enabled) ===${NC}"
+    printf '\n%s%s%s\n' "$BOLD$BLUE" "$(rule_title "Auto-fix (--fix)")" "$NC"
     local user uid home shell rc alias_cmd
 
     # Owner-only access for ~/.ssh and Minikube keys of root and regular users
@@ -296,31 +337,34 @@ apply_fixes() {
     done
 
     apply_runbook_fixes
-    echo -e "${GREEN}[OK] Auto-fix completed: Permissions, safety aliases & runbook fixes applied.${NC}"
+    log_pass "Auto-fix completed: key permissions, safety aliases and runbook fixes applied."
+}
+
+# refresh_step LABEL CMD...: one database refresh with a spinner and an OK/failed line
+refresh_step() {
+    local step_label=$1
+    shift
+    if with_spinner "$step_label" "$@" &>/dev/null; then
+        printf '  %s[ OK ]%s %s\n' "$C_OK" "$NC" "$step_label"
+    else
+        printf '  %s[FAIL]%s %s %s(offline, locked or already current)%s\n' "$C_WARN" "$NC" "$step_label" "$DIM" "$NC"
+    fi
 }
 
 update_security_databases() {
-    echo -e "\n${YELLOW}--- Updating Security & Audit Tool Databases ---${NC}"
+    printf '\n%s%s%s\n' "$BOLD$BLUE" "$(rule_title "Updating security databases (--update-db)")" "$NC"
     case "$PKG_MGR" in
-        apt)
-            echo -n "Updating APT package index... "
-            apt-get update -qq 2>/dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped/Cached${NC}"
-            ;;
-        dnf)
-            echo -n "Refreshing DNF repository metadata... "
-            dnf makecache --refresh &>/dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped/Cached${NC}"
-            ;;
+        apt) refresh_step "APT package index" apt-get update -qq ;;
+        dnf) refresh_step "DNF repository metadata" dnf makecache --refresh ;;
     esac
     if have freshclam; then
         if unit_active clamav-freshclam; then
-            echo "ClamAV signatures: kept current by the clamav-freshclam daemon - manual freshclam skipped."
+            note "ClamAV signatures are kept current by the clamav-freshclam daemon."
         else
-            echo -n "Updating ClamAV virus signatures... "
-            freshclam --quiet 2>/dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Failed or locked${NC}"
+            refresh_step "ClamAV virus signatures" freshclam --quiet
         fi
     fi
-    if have trivy; then
-        echo -n "Updating Trivy vulnerability database... "
-        trivy image --download-db-only 2>/dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped/Up to date${NC}"
-    fi
+    have fwupdmgr && refresh_step "Firmware metadata (LVFS)" timeout 120 fwupdmgr refresh --force
+    have trivy && refresh_step "Trivy vulnerability database" trivy image --download-db-only
+    return 0
 }

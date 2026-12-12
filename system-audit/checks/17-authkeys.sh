@@ -49,4 +49,4 @@ section_authorized_keys() {
     [[ ${#writable[@]} -eq 0 && ${#dsa[@]} -eq 0 ]] && log_pass "Audited ${keys_count} authorized key(s): file permissions and key types are fine."
 }
 
-register_section authkeys "SSH Authorized Keys (All Users)" section_authorized_keys
+register_section authkeys "SSH Authorized Keys (All Users)" section_authorized_keys "SSH authorized keys"

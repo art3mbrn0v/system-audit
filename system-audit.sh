@@ -7,13 +7,15 @@
 #   --fix                apply safe permission/config remediations
 #   --install            install missing scanner packages (apt/dnf)
 #   --restart-services   restart services reported by needrestart / failed units
-#   --update-db          refresh APT/ClamAV/Trivy security databases
+#   --update-db          refresh APT/ClamAV/Trivy databases and fwupd firmware metadata
 #   --clean-cache        delete reclaimable user caches (thumbnails, pip, npm ...)
 #   --clean-history      remove lines with secrets from shell history (backup kept)
 #   --no-dict            disable the weak-password dictionary check
 #   --refresh-dict       refresh the external weak-password dictionary cache
 #   --quick              skip slow scanners (ClamAV, chkrootkit, debsums, Lynis, Trivy,
 #                        unhide, nmap, weak-password dictionary): minutes instead of 10+
+#   --no-color           plain output (also when NO_COLOR is set or stdout is not a terminal)
+#   --color              force colors, e.g. when piping into 'less -R'
 #   --report-dir DIR     where to write the report (default: ./reports)
 #   --exclude PATH       skip PATH in filesystem-wide scans (repeatable; container
 #                        and VM storage such as /var/lib/docker is skipped by default)
@@ -22,8 +24,21 @@
 #   --list               list section ids and exit
 #   -h, --help           show this help
 # Output: <report-dir>/audit-<date>.md (summary & findings) and audit-<date>.log (full output)
-# Exit code: 0 = no critical findings, 1 = critical findings, 2 = usage error
+#         audit-<date>.findings is compared with the previous run of the same mode:
+#         the report lists new, changed and resolved warnings / critical findings
+# Exit code: 0 = no critical findings, 1 = critical findings, 2 = usage error or
+#            another audit is already running, 130 = interrupted
 # ==============================================================================
+
+# Bash 4.4+ is required (associative arrays, mapfile -d, ${var@...}); refuse sh/dash early
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "Error: run this script with bash: sudo bash $0" >&2
+    exit 2
+fi
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "Error: bash 4.4 or newer is required (found ${BASH_VERSION})." >&2
+    exit 2
+fi
 
 AUDIT_ENTRY="$(readlink -f "${BASH_SOURCE[0]}")"
 AUDIT_ROOT="$(dirname "$AUDIT_ENTRY")"

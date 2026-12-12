@@ -1,5 +1,29 @@
 # Disk encryption and mandatory access control.
 
+# Swap holds memory pages (passwords, keys, documents) and survives power-off: on an
+# encrypted system it must be encrypted too (LUKS/LVM-on-LUKS, or zram which stays in RAM)
+audit_swap_encryption() {
+    local name type dev clear_swap=() total=0
+    while read -r name type _; do
+        [[ "$name" == Filename || -z "$name" ]] && continue
+        total=$((total + 1))
+        [[ "$name" == /dev/zram* ]] && continue
+        if [[ "$type" == file ]]; then
+            dev=$(findmnt -n -o SOURCE --target "$name" 2>/dev/null)
+            dev=${dev%%\[*}   # btrfs: /dev/dm-0[/@swap]
+        else
+            dev=$name
+        fi
+        matches '^crypt$' "$(lsblk -s -n -o TYPE "$dev" 2>/dev/null)" || clear_swap+=("${name} (${type})")
+    done < /proc/swaps
+    [[ "$total" -gt 0 ]] || return 0
+    if [[ ${#clear_swap[@]} -eq 0 ]]; then
+        log_pass "Swap is encrypted or in RAM (zram): memory contents never reach the disk in clear."
+    elif root_on_luks; then
+        log_warn "Swap is NOT encrypted while / is: passwords and keys paged out to swap stay readable on the disk:" "${clear_swap[@]}"
+    fi
+}
+
 audit_disk_encryption() {
     subsection "Full Disk Encryption (LUKS)"
     local luks_devices=0 dev
@@ -21,6 +45,8 @@ audit_disk_encryption() {
     else
         log_crit "No disk encryption: a stolen disk exposes all data. Recommended: LUKS full disk encryption."
     fi
+
+    audit_swap_encryption
 
     if awk '!/^[[:space:]]*#/ && NF >= 3 && $3 ~ /^\// {found = 1} END {exit !found}' /etc/crypttab 2>/dev/null; then
         log_warn "crypttab unlocks a volume with a key file on disk (no passphrase prompt):" \
@@ -60,4 +86,4 @@ section_encryption_and_mac() {
     audit_mac
 }
 
-register_section crypto "Disk Encryption (LUKS) & MAC Framework (SELinux / AppArmor)" section_encryption_and_mac
+register_section crypto "Disk Encryption (LUKS) & MAC Framework (SELinux / AppArmor)" section_encryption_and_mac "Encryption & MAC"

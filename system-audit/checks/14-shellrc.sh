@@ -74,4 +74,4 @@ section_shell_configs() {
     audit_path_dirs
 }
 
-register_section shellrc "Shell Config Files (.bashrc, .zshrc), Safety Aliases & \$PATH" section_shell_configs
+register_section shellrc "Shell Config Files (.bashrc, .zshrc), Safety Aliases & \$PATH" section_shell_configs "Shell config & PATH"

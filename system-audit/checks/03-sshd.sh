@@ -23,7 +23,7 @@ audit_sshd_directives() {
     value=$(sshd_param port 22)
     echo -e "  SSH Listening Port          : ${CYAN}${value}${NC}"
     if [[ "$value" == "22" ]]; then
-        echo -e "  ${DIM}Tip: a non-standard port reduces automated brute-force noise in the logs.${NC}"
+        note "Tip: a non-standard port reduces automated brute-force noise in the logs."
     else
         log_pass "SSH daemon running on custom non-standard port (${value})."
     fi
@@ -31,7 +31,7 @@ audit_sshd_directives() {
     value=$(sshd_param permitrootlogin prohibit-password)
     echo -e "  PermitRootLogin             : ${CYAN}${value}${NC}"
     case "$value" in
-        yes) log_crit "PermitRootLogin is enabled ('yes'): direct root SSH login allows brute-force attacks against root. Recommended: 'no' or 'prohibit-password'." ;;
+        yes) log_crit --fix "PermitRootLogin prohibit-password  # in /etc/ssh/sshd_config.d/, then: systemctl reload ssh" "PermitRootLogin is enabled ('yes'): direct root SSH login allows brute-force attacks against root. Recommended: 'no' or 'prohibit-password'." ;;
         prohibit-password|without-password) log_pass "PermitRootLogin set to '${value}' (root SSH login via key only)." ;;
         *) log_pass "PermitRootLogin set to '${value}' (direct root SSH login disabled)." ;;
     esac
@@ -39,7 +39,7 @@ audit_sshd_directives() {
     value=$(sshd_param passwordauthentication yes)
     echo -e "  PasswordAuthentication      : ${CYAN}${value}${NC}"
     if [[ "$value" == "yes" ]]; then
-        log_warn "PasswordAuthentication is enabled: password brute-force is possible. Recommended: 'PasswordAuthentication no' with SSH keys."
+        log_warn --fix "PasswordAuthentication no  # in /etc/ssh/sshd_config.d/, after your key login works" "PasswordAuthentication is enabled: password brute-force is possible. Recommended: 'PasswordAuthentication no' with SSH keys."
     else
         log_pass "PasswordAuthentication is disabled (SSH key authentication enforced)."
     fi
@@ -115,7 +115,7 @@ audit_sshd_crypto() {
 
 section_sshd() {
     if [[ ! -f /etc/ssh/sshd_config && ! -d /etc/ssh/sshd_config.d ]]; then
-        echo -e "  OpenSSH daemon config not found (/etc/ssh/sshd_config missing): SSH server is not installed."
+        note "No OpenSSH server configuration (/etc/ssh/sshd_config): the SSH server is not installed."
         return 0
     fi
     have sshd && SSHD_EFFECTIVE=$(sshd -T 2>/dev/null)
@@ -123,4 +123,4 @@ section_sshd() {
     audit_sshd_crypto
 }
 
-register_section sshd "SSH Daemon Configuration, Ciphers & Security Directives" section_sshd
+register_section sshd "SSH Daemon Configuration, Ciphers & Security Directives" section_sshd "SSH daemon"

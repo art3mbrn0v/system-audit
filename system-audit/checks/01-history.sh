@@ -2,7 +2,7 @@
 
 clean_history_file() {   # clean_history_file FILE REGEX
     local file="$1" regex="$2" tmp
-    echo "Processing ${file}..."
+    note "Cleaning ${file}"
     tmp=$(mktemp -p "$WORK_DIR")
     # grep fails when nothing would be left or the file is unreadable: never truncate then
     if grep -vEia -- "$regex" "$file" > "$tmp" 2>/dev/null && ! cmp -s "$tmp" "$file"; then
@@ -45,4 +45,4 @@ section_shell_history() {
     fi
 }
 
-register_section history "Shell History: Sensitive Data in Command Lines" section_shell_history
+register_section history "Shell History: Sensitive Data in Command Lines" section_shell_history "Shell history"

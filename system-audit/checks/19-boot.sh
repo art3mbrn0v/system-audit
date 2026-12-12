@@ -15,11 +15,11 @@ audit_grub() {
     fi
     owner=$(stat -c "%U:%G" "$found_cfg" 2>/dev/null)
     mode=$(file_mode "$found_cfg")
-    echo -e "  ${found_cfg}: mode ${mode}, owner ${owner}"
+    note "${found_cfg}: mode ${mode}, owner ${owner}"
     if [[ "$mode" =~ ^(600|700|400|440)$ && "$owner" == root:* ]]; then
         log_pass "GRUB configuration is root-only (${mode})."
     else
-        log_warn "GRUB configuration ${found_cfg} is readable by others or not owned by root (${mode} ${owner}); recommended 600 root:root."
+        log_warn --fix "chown root:root ${found_cfg} && chmod 600 ${found_cfg}" "GRUB configuration ${found_cfg} is readable by others or not owned by root (${mode} ${owner})."
     fi
 
     if grep -qsE "password_pbkdf2|password " "$found_cfg" || grep -rqsE "password_pbkdf2|password " /etc/grub.d/; then
@@ -53,7 +53,7 @@ audit_boot_state() {
     subsection "Kernel Command Line & Secure Boot"
     local cmdline tok tokens dangerous=() weakened=()
     cmdline=$(cat /proc/cmdline 2>/dev/null)
-    echo -e "  /proc/cmdline: ${CYAN}${cmdline}${NC}"
+    printf '  /proc/cmdline: %s%s%s\n' "$CYAN" "$cmdline" "$NC"
     read -ra tokens <<< "$cmdline"
     for tok in "${tokens[@]}"; do
         case "$tok" in
@@ -70,13 +70,21 @@ audit_boot_state() {
         log_pass "No security features disabled on the kernel command line."
     fi
 
+    # Kernel lockdown keeps even root from modifying the running kernel (kexec, /dev/mem, unsigned modules)
+    local lockdown
+    lockdown=$(grep -oE '\[[a-z]+\]' /sys/kernel/security/lockdown 2>/dev/null | tr -d '[]')
+    case "$lockdown" in
+        integrity|confidentiality) log_pass "Kernel lockdown is active (${lockdown})." ;;
+        none) log_info "Kernel lockdown is off: root can modify the running kernel (enabled automatically with Secure Boot on most distributions)." ;;
+    esac
+
     if have mokutil; then
         local sb_state
         sb_state=$(mokutil --sb-state 2>/dev/null)
         if [[ "$sb_state" == *"SecureBoot enabled"* ]]; then
             log_pass "UEFI Secure Boot is enabled."
         else
-            log_warn "UEFI Secure Boot is disabled (${sb_state:-state unknown}): boot chain tampering is not detected."
+            log_warn --fix "enable Secure Boot in the UEFI firmware setup" "UEFI Secure Boot is disabled (${sb_state:-state unknown}): boot chain tampering is not detected."
         fi
     elif [[ -d /sys/firmware/efi ]]; then
         local sb_var
@@ -101,19 +109,26 @@ SYSCTL_EXPECTED=(
     "fs.protected_hardlinks|1|hardlink attacks blocked"
     "fs.suid_dumpable|0|SUID programs do not write core dumps"
     "net.ipv4.tcp_syncookies|1|SYN flood protection"
+    "kernel.unprivileged_bpf_disabled|>=1|unprivileged users cannot load BPF programs (common exploit primitive)"
+    "kernel.perf_event_paranoid|>=2|unprivileged users cannot profile the kernel"
+    "fs.protected_fifos|>=1|FIFO spoofing in sticky directories blocked"
+    "fs.protected_regular|>=1|file spoofing in sticky directories blocked"
+    "net.ipv4.conf.all.accept_redirects|0|ICMP redirects cannot reroute traffic"
+    "net.ipv6.conf.all.accept_redirects|0|IPv6 ICMP redirects cannot reroute traffic"
+    "net.ipv4.conf.all.accept_source_route|0|source-routed packets are dropped"
     "net.ipv4.ip_forward|0|host does not route packets"
     "net.ipv6.conf.all.forwarding|0|host does not route IPv6 packets"
 )
 
 audit_sysctl() {
     subsection "Kernel Hardening Parameters (sysctl)"
-    local entry param want why value bad=() bridges=false
+    local entry param want why value bad=() fix_lines=() bridges=false
     matches ': (virbr|docker)[0-9]' "$(ip -o link show 2>/dev/null)" && bridges=true
     for entry in "${SYSCTL_EXPECTED[@]}"; do
         IFS='|' read -r param want why <<< "$entry"
         value=$(sysctl -n "$param" 2>/dev/null)
         [[ -n "$value" ]] || continue
-        echo "  ${param} = ${value}"
+        printf '  %-40s %s\n' "$param" "$value"
         if [[ "$param" == *forward* && "$value" != "0" && "$bridges" == true ]]; then
             continue   # libvirt/docker NAT networking needs forwarding
         fi
@@ -123,13 +138,15 @@ audit_sysctl() {
             [[ "$value" == "$want" ]] && continue
         fi
         bad+=("${param} = ${value} (recommended ${want#>=}: ${why})")
+        fix_lines+=("${param} = ${want#>=}")
     done
-    [[ "$bridges" == true ]] && echo -e "  ${DIM}IP forwarding is allowed: libvirt/docker bridges need it.${NC}"
+    [[ "$bridges" == true ]] && note "IP forwarding is allowed: libvirt/docker bridges need it."
     if [[ "$(sysctl -n kernel.randomize_va_space 2>/dev/null)" == "0" ]]; then
         log_crit "ASLR is disabled (kernel.randomize_va_space = 0): memory-corruption exploits become reliable."
     fi
     if [[ ${#bad[@]} -gt 0 ]]; then
-        log_warn "Kernel hardening parameters below the recommended value (set them in /etc/sysctl.d/):" "${bad[@]}"
+        log_warn --fix "printf '%s\n' $(printf "'%s' " "${fix_lines[@]}")>> /etc/sysctl.d/90-hardening.conf && sysctl --system" \
+            "Kernel hardening parameters below the recommended value:" "${bad[@]}"
     else
         log_pass "All checked kernel hardening parameters have the recommended values."
     fi
@@ -141,10 +158,41 @@ audit_sysctl() {
     fi
 }
 
+# CPU side-channel vulnerabilities as the kernel sees them, and the microcode that fixes many
+audit_cpu_vulnerabilities() {
+    subsection "CPU Vulnerabilities & Microcode"
+    local f state vulnerable=() vendor pkg="" revision
+    for f in /sys/devices/system/cpu/vulnerabilities/*; do
+        [[ -r "$f" ]] || continue
+        state=$(cat "$f" 2>/dev/null)
+        [[ "$state" == Vulnerable* ]] && vulnerable+=("${f##*/}: ${state}")
+    done
+    vendor=$(awk -F': ' '/^vendor_id/ {print $2; exit}' /proc/cpuinfo)
+    revision=$(awk -F': ' '/^microcode/ {print $2; exit}' /proc/cpuinfo)
+    case "$vendor" in
+        GenuineIntel) pkg=intel-microcode ;;
+        AuthenticAMD) pkg=amd64-microcode ;;
+    esac
+
+    if [[ ${#vulnerable[@]} -gt 0 ]]; then
+        local hint="update the BIOS/UEFI from the laptop/board vendor - CPU vendors ship many fixes only there"
+        [[ "${vulnerable[*]}" == *microcode* ]] && hint="microcode ${revision:-unknown} lacks the fix: ${hint}; ${pkg:-the microcode package} only helps when it carries a newer revision"
+        log_warn "CPU vulnerabilities without full mitigation (${hint}):" "${vulnerable[@]}"
+    elif [[ -d /sys/devices/system/cpu/vulnerabilities ]]; then
+        log_pass "All known CPU vulnerabilities are mitigated or not applicable (microcode ${revision:-unknown})."
+    fi
+
+    # Debian/Ubuntu ship microcode as a separate package (non-free-firmware); Fedora includes it
+    if [[ "$PKG_MGR" == apt && -n "$pkg" ]] && ! pkg_installed "$pkg"; then
+        log_warn "CPU microcode package '${pkg}' is not installed (security fixes for the CPU; needs the non-free-firmware component): apt install ${pkg}"
+    fi
+}
+
 section_boot_and_kernel() {
     audit_grub
     audit_boot_state
+    audit_cpu_vulnerabilities
     audit_sysctl
 }
 
-register_section boot "Bootloader, Secure Boot & Kernel Hardening (sysctl)" section_boot_and_kernel
+register_section boot "Bootloader, Secure Boot, CPU Vulnerabilities & Kernel Hardening (sysctl)" section_boot_and_kernel "Boot & kernel hardening"
