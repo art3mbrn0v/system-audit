@@ -14,6 +14,8 @@
 #   --refresh-dict       refresh the external weak-password dictionary cache
 #   --quick              skip slow scanners (ClamAV, chkrootkit, debsums, Lynis, Trivy,
 #                        unhide, nmap, weak-password dictionary): minutes instead of 10+
+#   --offline            no outbound probes: saved SSH host keys are not compared with
+#                        the live hosts and the LAN is not scanned
 #   --no-color           plain output (also when NO_COLOR is set or stdout is not a terminal)
 #   --color              force colors, e.g. when piping into 'less -R'
 #   --report-dir DIR     where to write the report (default: ./reports)

@@ -238,6 +238,7 @@ run_mode() {
         echo -n "report-only (no changes made)"
     fi
     [[ "$QUICK_MODE" == true ]] && echo -n ", quick (slow scanners skipped)"
+    [[ "$OFFLINE_MODE" == true ]] && echo -n ", offline (no outbound probes)"
     echo
 }
 

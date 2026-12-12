@@ -1,5 +1,57 @@
 # Package repositories, kernel packages, recommended security tools, held packages.
 
+# apt_repo_entries FILE...: "URL|yes|FILE" or "URL|no|FILE" per enabled APT repository: does the entry
+# pin its signing key with signed-by / Signed-By? (one-line .list and deb822 .sources formats)
+apt_repo_entries() {
+    awk '
+        function flush(   n, i, u) {
+            if (uris != "" && !disabled) {
+                n = split(uris, u, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) if (u[i] != "") print u[i] "|" (signed == "yes" ? "yes" : "no") "|" file
+            }
+            uris = ""; signed = "no"; disabled = 0
+        }
+        FNR == 1 { flush(); deb822 = (FILENAME ~ /\.sources$/); file = FILENAME }
+        !deb822 {
+            if ($0 ~ /^[[:space:]]*deb(-src)?[[:space:]]/ && match($0, /(https?|ftp):\/\/[^] ]+/))
+                print substr($0, RSTART, RLENGTH) "|" ($0 ~ /signed-by=[^] ]/ ? "yes" : "no") "|" FILENAME
+            next
+        }
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { flush(); next }
+        # An inline key follows an empty "Signed-By:" as indented continuation lines
+        /^[[:space:]]+[^[:space:]]/ { if (signed == "pending") signed = "yes"; next }
+        {
+            key = tolower($0); sub(/:.*/, "", key); val = $0; sub(/^[^:]*:[[:space:]]*/, "", val)
+            if (key == "uris") uris = val
+            else if (key == "signed-by") signed = (val != "") ? "yes" : "pending"
+            else if (key == "enabled" && tolower(val) == "no") disabled = 1
+        }
+        END { flush() }
+    ' "$@" 2>/dev/null | sort -u
+}
+
+# APT keys that verify EVERY repository: the legacy keyring and unowned files in trusted.gpg.d.
+# A vendor key placed there can sign packages that replace Debian's own.
+audit_apt_trust() {
+    local files=("$@") global=() f url signed source unsigned=()
+    [[ -s /etc/apt/trusted.gpg ]] && global+=("/etc/apt/trusted.gpg (legacy apt-key keyring)")
+    for f in /etc/apt/trusted.gpg.d/*; do
+        [[ -f "$f" ]] || continue
+        [[ -n "$(pkg_owner "$f")" ]] || global+=("$f (not from a package)")
+    done
+    while IFS='|' read -r url signed source; do
+        [[ -n "$url" && "$signed" == no ]] && unsigned+=("${url} (${source})")
+    done < <(apt_repo_entries "${files[@]}")
+    if [[ ${#global[@]} -gt 0 ]]; then
+        log_warn --fix "move each vendor key to /etc/apt/keyrings/ and reference it with Signed-By in that vendor's .sources file" \
+            "APT keys trusted for every repository (a vendor key here can sign replacements for Debian packages):" "${global[@]}"
+    else
+        log_pass "No vendor keys in the global APT keyring: each key verifies only its own repository."
+    fi
+    [[ ${#unsigned[@]} -gt 0 ]] && log_info "Repositories without Signed-By (checked against every trusted key; add the matching keyring path):" "${unsigned[@]}"
+}
+
 audit_repositories() {
     subsection "Package Repositories (Official vs Third-Party)"
     local urls official=() third_party=() url domain
@@ -33,6 +85,7 @@ audit_repositories() {
     else
         log_pass "All ${#official[@]} package repositories belong to the distribution."
     fi
+    [[ "$PKG_MGR" == apt && ${#files[@]} -gt 0 ]] && audit_apt_trust "${files[@]}"
 }
 
 audit_kernel_packages() {

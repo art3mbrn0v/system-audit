@@ -1,6 +1,6 @@
 # system-audit
 
-A security and health check of a Linux machine in a single run: 25 sections, about 80 checks, a score from 0 to 100 and a Markdown report. By default the script changes nothing on the system; it only inspects and writes a report.
+A security and health check of a Linux machine in a single run: 28 sections, about 90 checks, a score from 0 to 100 and a Markdown report. By default the script changes nothing on the system; it only inspects and writes a report.
 
 Built for Debian and Ubuntu, mostly works on Fedora as well. Requires bash 4.4 or newer.
 
@@ -20,6 +20,7 @@ Without root some checks cannot work: `/etc/shadow` is unreadable, other users' 
 | Option | What it does |
 |---|---|
 | `--quick` | skips ClamAV, chkrootkit, debsums, Lynis, Trivy, unhide, nmap and the weak-password check |
+| `--offline` | makes no outbound connections: saved SSH host keys are not compared with the live hosts, the LAN is not scanned |
 | `--fix` | applies safe permission and configuration fixes |
 | `--install` | installs missing scanners via apt or dnf |
 | `--update-db` | refreshes the APT, ClamAV and Trivy databases and the firmware metadata (fwupd) |
@@ -27,6 +28,22 @@ Without root some checks cannot work: `/etc/shadow` is unreadable, other users' 
 | `--no-color` | plain output without colors |
 
 Exit code: 0 if there are no critical findings, 1 if there are, 2 on a usage error or when another audit is already running, 130 when interrupted.
+
+## What is checked
+
+Security: firewall and listening ports, SSH server and client, saved SSH host keys, keys and certificates, accounts, passwords and sudo, PAM, file permissions, SUID files, persistence (cron, timers, services, autostart, udev), processes and rootkit indicators, containers, packages, repositories and their signing keys, updates, boot chain, kernel hardening, CPU vulnerabilities, DNS, Wi-Fi, logging, disk encryption, screen lock, and secrets stored in plain files.
+
+Health: disk SMART data, storage and machine-check errors in the kernel log, filesystem error records, memory error counters, battery wear, disk space, failed services and time synchronisation.
+
+### Saved SSH host keys
+
+`known_hosts` remembers the key of every server you have connected to. The audit asks each saved host for its current key with `ssh-keyscan` (it only reads the public key, it does not log in) and compares:
+
+- same key: the host is listed as matching;
+- different key: a warning. Either the server or VM was reinstalled, or someone is in the middle; `ssh` refuses such a host until the old line is removed, and the danger is removing it without checking the new fingerprint;
+- an old key of the same type still saved next to the current one: a note, because the old key is still trusted.
+
+Debian hashes `known_hosts` entries, so host names cannot be read back from the file. Candidates come from `~/.ssh/config`, shell history (`ssh`, `scp`, `rsync`, `git@host:` remotes) and common Git hosting services, and `ssh-keygen -F` tells which of them are saved. Hosts you never typed by name in those places stay unidentified; the report says how many keys were identified.
 
 ## Output
 

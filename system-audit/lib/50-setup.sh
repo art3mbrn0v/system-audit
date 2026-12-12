@@ -57,6 +57,7 @@ parse_args() {
             --no-dict)          FETCH_EXTERNAL_PASSWORDS=false ;;
             --refresh-dict)     REFRESH_EXTERNAL_PASSWORDS=true ;;
             --quick)            QUICK_MODE=true ;;
+            --offline)          OFFLINE_MODE=true ;;
             --no-color)         USE_COLOR=never ;;
             --color)            USE_COLOR=always ;;
             --report-dir|--only|--skip|--exclude)

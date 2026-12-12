@@ -17,6 +17,12 @@ count_lines() { grep -c . <<< "$1"; }
 
 unit_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
 unit_exists() { [[ -n "$(systemctl list-unit-files --no-legend "$1" 2>/dev/null)" ]]; }
+# systemd_reachable: systemctl can talk to the system manager (not in a container, chroot or
+# user namespace); without it "inactive" answers mean nothing
+systemd_reachable() {
+    [[ -n "${SYSTEMD_REACHABLE:-}" ]] || { systemctl show-environment &>/dev/null && SYSTEMD_REACHABLE=yes || SYSTEMD_REACHABLE=no; }
+    [[ "$SYSTEMD_REACHABLE" == yes ]]
+}
 
 file_mode() { stat -L -c %a "$1" 2>/dev/null; }
 # mode_has MODE BITS: any of the octal BITS is set in MODE (mode_has 755 022 -> group/other writable?)

@@ -35,12 +35,38 @@ section_updates() {
     subsection "Automatic Security Updates"
     if [[ "$auto" == true ]]; then
         log_pass "Automatic security updates are enabled ($([[ "$PKG_MGR" == apt ]] && echo unattended-upgrades || echo dnf-automatic))."
+        [[ "$PKG_MGR" == apt ]] && audit_unattended_runs
     else
         case "$PKG_MGR" in
             apt) log_warn --fix "apt install unattended-upgrades && dpkg-reconfigure -plow unattended-upgrades" \
                      "Automatic security updates are NOT enabled." ;;
             dnf) log_warn "Automatic updates are NOT enabled. Configure dnf-automatic (apply_updates = yes) and enable its timer." ;;
         esac
+    fi
+}
+
+# Enabled is not the same as running: the timers may be off or the job may fail every day
+audit_unattended_runs() {
+    local timer stopped=() last age log_dir=/var/log/unattended-upgrades
+    if systemd_reachable; then
+        for timer in apt-daily.timer apt-daily-upgrade.timer; do
+            unit_active "$timer" || stopped+=("$timer")
+        done
+    fi
+    if [[ ${#stopped[@]} -gt 0 ]]; then
+        log_warn --fix "systemctl enable --now ${stopped[*]}" \
+            "Automatic updates are configured, but their timers are not active - they never start:" "${stopped[@]}"
+        return 0
+    fi
+    last=$(cat "$log_dir/unattended-upgrades.log" "$log_dir/unattended-upgrades.log.1" 2>/dev/null \
+        | grep 'Starting unattended upgrades script' | sort | tail -n 1 | cut -c1-19)
+    [[ -n "$last" ]] || return 0
+    age=$(( ( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || date +%s) ) / 86400 ))
+    if [[ "$age" -gt 7 ]]; then
+        log_warn --fix "journalctl -u apt-daily-upgrade.service -n 50; unattended-upgrade --dry-run --debug" \
+            "unattended-upgrades last ran ${age} days ago (${last}): updates are not being installed."
+    else
+        note "unattended-upgrades last ran ${last}."
     fi
 }
 

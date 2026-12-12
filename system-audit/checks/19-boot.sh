@@ -78,6 +78,29 @@ audit_boot_state() {
         none) log_info "Kernel lockdown is off: root can modify the running kernel (enabled automatically with Secure Boot on most distributions)." ;;
     esac
 
+    # DMA protection: with an IOMMU, a device on a PCIe / Thunderbolt / USB4 port cannot read
+    # arbitrary memory (DMA attacks with a malicious plug-in device)
+    local tb_domain tb_sec tb_prot iommu_on=false
+    compgen -G "/sys/class/iommu/*" > /dev/null && iommu_on=true
+    for tb_domain in /sys/bus/thunderbolt/devices/domain*; do
+        [[ -d "$tb_domain" ]] || continue
+        tb_sec=$(cat "$tb_domain/security" 2>/dev/null)
+        tb_prot=$(cat "$tb_domain/iommu_dma_protection" 2>/dev/null)
+        if [[ "$tb_prot" == 1 ]]; then
+            log_pass "Thunderbolt/USB4 ${tb_domain##*/}: kernel DMA protection is on (security level ${tb_sec:-unknown})."
+        elif [[ "$tb_sec" == none ]]; then
+            log_warn --fix "enable Kernel DMA Protection / IOMMU in the firmware setup, or set the Thunderbolt security level to 'user'" \
+                "Thunderbolt/USB4 ${tb_domain##*/} accepts any device without DMA protection: a plugged-in device can read memory."
+        else
+            log_info "Thunderbolt/USB4 ${tb_domain##*/}: security level ${tb_sec:-unknown}, but no kernel DMA protection (enable it in the firmware setup)."
+        fi
+    done
+    if [[ "$iommu_on" == true ]]; then
+        note "IOMMU is active: devices are limited to the memory the kernel assigns them."
+    else
+        log_info "IOMMU is off: PCIe/Thunderbolt devices could read any memory via DMA (enable AMD-Vi / VT-d in the firmware setup)."
+    fi
+
     if have mokutil; then
         local sb_state
         sb_state=$(mokutil --sb-state 2>/dev/null)

@@ -54,6 +54,21 @@ audit_bluetooth() {
     fi
 }
 
+# nm_open_autoconnect FILE: prints the SSID and succeeds when a NetworkManager profile is a
+# Wi-Fi network without encryption (no WPA/WEP/OWE key management) that connects automatically
+nm_open_autoconnect() {
+    awk -F= '
+        /^\[/ { sec = $0; next }
+        sec == "[connection]" && $1 == "type" { type = $2 }
+        sec == "[connection]" && $1 == "autoconnect" { auto = $2 }
+        sec ~ /^\[(wifi|802-11-wireless)\]$/ && $1 == "ssid" { ssid = $2 }
+        sec ~ /^\[(wifi-security|802-11-wireless-security)\]$/ && $1 == "key-mgmt" { km = $2 }
+        END {
+            if ((type == "wifi" || type == "802-11-wireless") && km == "" && auto != "false") { print ssid; exit 0 }
+            exit 1
+        }' "$1" 2>/dev/null
+}
+
 audit_wifi_and_lan() {
     subsection "Wi-Fi & Local Network"
     local route gw iface cidr="" network=""
@@ -86,11 +101,22 @@ audit_wifi_and_lan() {
         echo "  Wi-Fi networks in range: $(count_lines "$wifi") (open: ${open_count})"
     fi
 
+    # Saved open networks the laptop joins by itself: anyone can name a hotspot the same
+    local f ssid open_auto=() open_names=()
+    for f in /etc/NetworkManager/system-connections/*; do
+        [[ -f "$f" ]] || continue
+        ssid=$(nm_open_autoconnect "$f") || continue
+        open_auto+=("${ssid} ($(basename "$f"))")
+        open_names+=("'$(awk -F= '$1 == "id" {print $2; exit}' "$f")'")
+    done
+    [[ ${#open_auto[@]} -gt 0 ]] && log_info --fix "nmcli connection modify ${open_names[0]} connection.autoconnect no  # for each" \
+        "Saved OPEN Wi-Fi networks joined automatically (a fake hotspot with the same name receives your traffic):" "${open_auto[@]}"
+
     [[ -n "$cidr" ]] || return 0
     # Scan the real local network, but never more than a /24 around our address
     local prefix=${cidr#*/} target="${network:-$cidr}" hosts
     [[ "$prefix" =~ ^[0-9]+$ && "$prefix" -lt 24 ]] && target="${cidr%/*}/24"
-    if have nmap && slow_scan "LAN host scan (nmap)"; then
+    if have nmap && [[ "$OFFLINE_MODE" != true ]] && slow_scan "LAN host scan (nmap)"; then
         hosts=$(with_spinner "nmap ping scan of ${target}" nmap -sn --host-timeout 3s "$target" 2>/dev/null \
             | awk '/Nmap scan report/ {sub(/^Nmap scan report for /, ""); print}')
         [[ -n "$hosts" ]] && log_info "Active hosts on the local network ($(count_lines "$hosts")):" "$hosts"

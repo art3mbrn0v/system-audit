@@ -29,6 +29,7 @@ UPDATE_SECURITY_DATABASES=false
 FETCH_EXTERNAL_PASSWORDS=true
 REFRESH_EXTERNAL_PASSWORDS=false
 QUICK_MODE=false          # --quick: skip slow external scanners
+OFFLINE_MODE=false        # --offline: no outbound probes (host key fetch, LAN scan)
 USE_COLOR=auto            # auto | always | never (--color / --no-color, NO_COLOR)
 REPORT_DIR="${AUDIT_ROOT}/reports"
 ONLY_SECTIONS=""
@@ -77,9 +78,9 @@ TOOLS_TO_CHECK=(
     "who" "last" "curl" "cryptsetup" "unhide" "lsusb" "lsblk" "lspci"
     "lynis" "needrestart" "debsums" "apt-get" "dnf" "rpm" "dpkg-query"
     "trivy" "docker" "podman" "lastb" "lastlog" "lastlog2" "wget" "bluetoothctl"
-    "mokutil" "fwupdmgr" "flock" "gsettings"
+    "mokutil" "fwupdmgr" "flock" "gsettings" "ssh-keyscan" "smartctl"
 )
-OPTIONAL_TOOLS=" trivy docker podman lastb lastlog lastlog2 wget bluetoothctl mokutil fwupdmgr gsettings nmcli "
+OPTIONAL_TOOLS=" trivy docker podman lastb lastlog lastlog2 wget bluetoothctl mokutil fwupdmgr gsettings nmcli smartctl "
 
 # --- Presentation (set by init_presentation, see lib/20-output.sh) ---
 RED="" GREEN="" YELLOW="" BLUE="" CYAN="" BOLD="" DIM="" NC=""
