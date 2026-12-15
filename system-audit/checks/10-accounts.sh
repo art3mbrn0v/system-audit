@@ -288,6 +288,29 @@ audit_shadow_passwords() {
         log_pass "No active account has an expired password."
     fi
     [[ ${#no_max[@]} -gt 0 ]] && note "Accounts without password expiry (normal per NIST SP 800-63B): ${no_max[*]}"
+
+    local aged=() puser pdate pdays
+    while IFS='|' read -r puser pdate pdays; do
+        [[ -n "$puser" ]] && aged+=("${puser}: last changed ${pdate} (${pdays} days ago)")
+    done < <(password_ages "$(cat /etc/shadow 2>/dev/null)" "$today" "$PASSWORD_MAX_AGE_DAYS")
+    if [[ ${#aged[@]} -gt 0 ]]; then
+        log_warn --fix "passwd <user>  # choose a new, unique password (a password manager helps)" \
+            "Passwords not changed for more than ${PASSWORD_MAX_AGE_DAYS} days:" "${aged[@]}"
+    else
+        log_pass "Every password was changed within the last ${PASSWORD_MAX_AGE_DAYS} days."
+    fi
+}
+
+# password_ages SHADOW_TEXT TODAY MAX_DAYS: accounts with a usable password last changed more than
+# MAX_DAYS days ago: "user|last change (YYYY-MM-DD)|days". Locked accounts (! or *) are skipped;
+# a last-change day of 0 (change forced at next login) or empty (aging off) is not an age.
+password_ages() {
+    local user pass lstchg days
+    while IFS=: read -r user pass lstchg _; do
+        [[ -n "$user" && -n "$pass" && "$pass" != [\!\*]* && "$lstchg" =~ ^[0-9]+$ && "$lstchg" -gt 0 ]] || continue
+        days=$(( $2 - lstchg ))
+        [[ "$days" -gt "$3" ]] && printf '%s|%s|%s\n' "$user" "$(date -u -d "@$(( lstchg * 86400 ))" +%F)" "$days"
+    done <<< "$1"
 }
 
 # login_def KEY: value of KEY in /etc/login.defs (empty if unset)

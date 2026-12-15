@@ -19,6 +19,18 @@ audit_minikube() {
     fi
 }
 
+# key_created_epoch KEY: best guess of when a key was made: the earliest of the modification and
+# birth times of the key and its .pub file. Changing the passphrase rewrites the private key
+# (new mtime) but not the .pub; birth times are 0 where the filesystem does not record them.
+key_created_epoch() {
+    local t earliest=""
+    for t in $(stat -c '%Y %W' "$1" "${1}.pub" 2>/dev/null); do
+        [[ "$t" =~ ^[0-9]+$ && "$t" -gt 0 ]] || continue
+        [[ -z "$earliest" || "$t" -lt "$earliest" ]] && earliest=$t
+    done
+    echo "${earliest:-0}"
+}
+
 audit_ssh_private_keys() {
     subsection "SSH Private Keys: Passphrase Protection & Age (Host & User Keys)"
     local now user uid home shell key entry owner
@@ -43,7 +55,8 @@ audit_ssh_private_keys() {
     for entry in "${keys[@]}"; do
         owner="${entry%%:*}"
         key="${entry#*:}"
-        mtime=$(stat -c %Y "$key" 2>/dev/null) || continue
+        mtime=$(key_created_epoch "$key")
+        [[ "$mtime" -gt 0 ]] || continue
         age_days=$(( (now - mtime) / 86400 ))
         created=$(date -d "@${mtime}" +%F)
 
@@ -54,10 +67,11 @@ audit_ssh_private_keys() {
             if have ssh-keygen && ssh-keygen -y -P "" -f "$key" &>/dev/null; then
                 unprotected+=("${owner}: ${key}")
             else
-                printf '  %s%s%s %s: %s %s(passphrase set, modified %s, %d days ago)%s\n' "$GREEN" "$G_DOT" "$NC" "$owner" "$key" "$DIM" "$created" "$age_days" "$NC"
+                printf '  %s%s%s %s: %s %s(passphrase set, created %s, %d days ago)%s\n' "$GREEN" "$G_DOT" "$NC" "$owner" "$key" "$DIM" "$created" "$age_days" "$NC"
             fi
+            # Host keys are not rotated routinely: every client would see a "host key changed" alarm
+            [[ "$age_days" -ge "$KEY_MAX_AGE_DAYS" ]] && old+=("${owner}: ${key} (created ${created}, ${age_days} days ago)")
         fi
-        [[ "$age_days" -ge 365 ]] && old+=("${key} (${age_days} days, created ${created})")
     done
 
     if [[ ${#keys[@]} -eq 0 ]]; then
@@ -70,9 +84,10 @@ audit_ssh_private_keys() {
         log_pass "All discovered user SSH private keys (${user_keys}) are protected with passphrases."
     fi
     if [[ ${#old[@]} -gt 0 ]]; then
-        log_warn "SSH keys older than 1 year (consider rotation):" "${old[@]}"
-    else
-        log_pass "All ${#keys[@]} SSH private key(s) are less than 1 year old."
+        log_warn --fix "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_$(date +%Y); add the new .pub to every server and service (GitHub, GitLab ...), test it, then remove the old key there and here" \
+            "User SSH keys older than ${KEY_MAX_AGE_DAYS} days (rotate them: a key that leaked unnoticed keeps working until it is replaced):" "${old[@]}"
+    elif [[ "$user_keys" -gt 0 ]]; then
+        log_pass "All ${user_keys} user SSH key(s) are younger than ${KEY_MAX_AGE_DAYS} days."
     fi
 }
 

@@ -239,6 +239,7 @@ run_mode() {
     fi
     [[ "$QUICK_MODE" == true ]] && echo -n ", quick (slow scanners skipped)"
     [[ "$OFFLINE_MODE" == true ]] && echo -n ", offline (no outbound probes)"
+    [[ "${THERMAL_TEST_SECONDS:-0}" -gt 0 ]] && echo -n ", thermal test ${THERMAL_TEST_SECONDS}s"
     echo
 }
 

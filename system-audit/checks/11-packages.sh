@@ -127,14 +127,16 @@ audit_kernel_packages() {
 
 audit_recommended_packages() {
     subsection "Recommended Security Packages"
+    # Packages that protect the system. The scanners this audit runs (ClamAV, chkrootkit,
+    # Lynis, debsecan ...) are looked up, and offered for installation, in the pre-flight.
     local recommended=() pkg missing=() upgradable
     case "$PKG_MGR" in
         apt)
-            recommended=(ufw auditd apparmor unattended-upgrades clamav chkrootkit needrestart debsums lynis)
+            recommended=(ufw auditd apparmor unattended-upgrades)
             # fail2ban only makes sense when an SSH daemon is installed
             [[ -f /etc/ssh/sshd_config ]] && recommended+=(fail2ban)
             ;;
-        dnf) recommended=(fail2ban firewalld audit clamav chkrootkit policycoreutils crypto-policies) ;;
+        dnf) recommended=(fail2ban firewalld audit policycoreutils crypto-policies) ;;
         *)   return 0 ;;
     esac
     upgradable=$(pkg_upgrades | cut -f1)

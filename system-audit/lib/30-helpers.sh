@@ -170,6 +170,29 @@ bg_wait() {
 }
 bg_output() { cat "$WORK_DIR/bg-${1}.out" 2>/dev/null; }
 bg_errors() { cat "$WORK_DIR/bg-${1}.err" 2>/dev/null; }
+# leftover_processes PS_TEXT ROOT_PID "KEEP_PIDS": descendants of ROOT_PID in
+# `ps -eo pid=,ppid=,stat=,args=` text that still run ("pid args"), except the subtrees of
+# KEEP_PIDS (background jobs, the log writer), zombies and the ps that took the snapshot
+leftover_processes() {
+    awk -v root="$2" -v keep=" $3 " '
+        {
+            pid = $1; parent[pid] = $2; stat[pid] = $3; order[++n] = pid
+            a = $0; for (i = 1; i <= 3; i++) sub(/^[ \t]*[^ \t]+/, "", a); sub(/^[ \t]+/, "", a); args[pid] = a
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                p = order[i]
+                if (p == root || stat[p] ~ /^Z/ || args[p] ~ /^ps -eo pid=,ppid=,stat=,args=/) continue
+                owned = 0
+                for (q = p; q != "" && q + 0 > 1; q = parent[q]) {
+                    if (index(keep, " " q " ")) break
+                    if (parent[q] == root) { owned = 1; break }
+                }
+                if (owned) print p " " args[p]
+            }
+        }' <<< "$1"
+}
+
 bg_stop_all() {
     local pid
     for pid in "${BG_PIDS[@]}"; do
@@ -215,6 +238,22 @@ socket_scope() {
     else
         echo Public
     fi
+}
+
+# is_removable_device NAME: a USB drive, SD card or other removable disk, or a partition on one
+# (sdb, sdb1, mmcblk0p1, mmc0 ...). SD cards report RM=0, so MMC devices are told apart by
+# their type: "SD" is a card, "MMC" is soldered-in eMMC storage (cheap laptops boot from it).
+is_removable_device() {
+    local name=${1#/dev/} parent info
+    [[ -n "$name" ]] || return 1
+    parent=$(lsblk -ndo PKNAME "/dev/$name" 2>/dev/null)
+    [[ -n "$parent" ]] && name=$parent
+    if [[ "$name" == mmc* ]]; then
+        [[ "$(cat "/sys/block/${name}/device/type" 2>/dev/null)" != MMC ]]
+        return
+    fi
+    info=$(lsblk -dno TRAN,RM "/dev/$name" 2>/dev/null)
+    [[ "$info" == usb* || "$info" =~ [[:space:]]1$ ]]
 }
 
 # Mount points of removable or external media (USB, SD cards, /media, /run/media, /mnt)

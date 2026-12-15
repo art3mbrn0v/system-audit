@@ -181,41 +181,10 @@ audit_sysctl() {
     fi
 }
 
-# CPU side-channel vulnerabilities as the kernel sees them, and the microcode that fixes many
-audit_cpu_vulnerabilities() {
-    subsection "CPU Vulnerabilities & Microcode"
-    local f state vulnerable=() vendor pkg="" revision
-    for f in /sys/devices/system/cpu/vulnerabilities/*; do
-        [[ -r "$f" ]] || continue
-        state=$(cat "$f" 2>/dev/null)
-        [[ "$state" == Vulnerable* ]] && vulnerable+=("${f##*/}: ${state}")
-    done
-    vendor=$(awk -F': ' '/^vendor_id/ {print $2; exit}' /proc/cpuinfo)
-    revision=$(awk -F': ' '/^microcode/ {print $2; exit}' /proc/cpuinfo)
-    case "$vendor" in
-        GenuineIntel) pkg=intel-microcode ;;
-        AuthenticAMD) pkg=amd64-microcode ;;
-    esac
-
-    if [[ ${#vulnerable[@]} -gt 0 ]]; then
-        local hint="update the BIOS/UEFI from the laptop/board vendor - CPU vendors ship many fixes only there"
-        [[ "${vulnerable[*]}" == *microcode* ]] && hint="microcode ${revision:-unknown} lacks the fix: ${hint}; ${pkg:-the microcode package} only helps when it carries a newer revision"
-        log_warn "CPU vulnerabilities without full mitigation (${hint}):" "${vulnerable[@]}"
-    elif [[ -d /sys/devices/system/cpu/vulnerabilities ]]; then
-        log_pass "All known CPU vulnerabilities are mitigated or not applicable (microcode ${revision:-unknown})."
-    fi
-
-    # Debian/Ubuntu ship microcode as a separate package (non-free-firmware); Fedora includes it
-    if [[ "$PKG_MGR" == apt && -n "$pkg" ]] && ! pkg_installed "$pkg"; then
-        log_warn "CPU microcode package '${pkg}' is not installed (security fixes for the CPU; needs the non-free-firmware component): apt install ${pkg}"
-    fi
-}
-
 section_boot_and_kernel() {
     audit_grub
     audit_boot_state
-    audit_cpu_vulnerabilities
     audit_sysctl
 }
 
-register_section boot "Bootloader, Secure Boot, CPU Vulnerabilities & Kernel Hardening (sysctl)" section_boot_and_kernel "Boot & kernel hardening"
+register_section boot "Bootloader, Secure Boot & Kernel Hardening (sysctl)" section_boot_and_kernel "Boot & kernel hardening"

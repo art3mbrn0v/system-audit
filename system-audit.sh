@@ -5,7 +5,8 @@
 # Usage: sudo ./system-audit.sh [options]
 #   (no options)         audit/report mode; no system remediation is performed
 #   --fix                apply safe permission/config remediations
-#   --install            install missing scanner packages (apt/dnf)
+#   --install            install the missing scanner packages without asking (an
+#                        interactive run asks once; see the pre-flight list)
 #   --restart-services   restart services reported by needrestart / failed units
 #   --update-db          refresh APT/ClamAV/Trivy databases and fwupd firmware metadata
 #   --clean-cache        delete reclaimable user caches (thumbnails, pip, npm ...)
@@ -16,6 +17,10 @@
 #                        unhide, nmap, weak-password dictionary): minutes instead of 10+
 #   --offline            no outbound probes: saved SSH host keys are not compared with
 #                        the live hosts and the LAN is not scanned
+#   --thermal-test[=SEC] CPU load test: all cores busy for SEC seconds (default 60, 10-900),
+#                        then peak temperature and clock speed. A full run does it on its own
+#                        (not on battery); this flag adds it to --quick or sets the length
+#   --no-thermal-test    skip the CPU load test
 #   --no-color           plain output (also when NO_COLOR is set or stdout is not a terminal)
 #   --color              force colors, e.g. when piping into 'less -R'
 #   --report-dir DIR     where to write the report (default: ./reports)

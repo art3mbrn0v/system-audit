@@ -23,21 +23,55 @@ report_footprint() {
     done
 }
 
+# reap_leftovers SECTION: a section must end what it starts (only bg_start jobs keep running).
+# Processes it left behind get 3 seconds to finish, then they are stopped and named, so one
+# section cannot load the machine or hold files while the next one is checked.
+reap_leftovers() {
+    local snapshot="$WORK_DIR/ps.txt" keep left="" pids i
+    keep="${TEE_PID} ${BG_PIDS[*]}"
+    for (( i = 0; i < 6; i++ )); do
+        ps -eo pid=,ppid=,stat=,args= > "$snapshot" 2>/dev/null || return 0
+        left=$(leftover_processes "$(< "$snapshot")" "$$" "$keep")
+        [[ -z "$left" ]] && return 0
+        sleep 0.5
+    done
+    pids=$(awk '{print $1}' <<< "$left")
+    # shellcheck disable=SC2086  # one PID per word
+    kill $pids 2>/dev/null
+    sleep 1
+    # shellcheck disable=SC2086
+    kill -9 $pids 2>/dev/null
+    printf '  %s%s left %d process(es) running; stopped: %s%s\n' "$C_WARN" "$1" "$(count_lines "$left")" \
+        "$(cut -c1-70 <<< "$left" | paste -sd';' | sed 's/;/; /g')" "$NC"
+}
+
+start_prestart_jobs() {   # start_prestart_jobs ENTRY...
+    local entry id
+    for entry in "$@"; do
+        id=${entry%%|*}
+        [[ -n "${SECTION_PRESTART[$id]:-}" ]] && "${SECTION_PRESTART[$id]}"
+    done
+    return 0
+}
+
 run_sections() {
     local entry id title fn short selected=()
     for entry in "${SECTIONS[@]}"; do
         section_selected "${entry%%|*}" && selected+=("$entry")
     done
     SECTION_TOTAL=${#selected[@]}
-    # Slow scanners of later sections start now and run while the other sections are checked
-    for entry in "${selected[@]}"; do
-        id=${entry%%|*}
-        [[ -n "${SECTION_PRESTART[$id]:-}" ]] && "${SECTION_PRESTART[$id]}"
-    done
+    local started=false
     for entry in "${selected[@]}"; do
         IFS='|' read -r id title fn short <<< "$entry"
+        # Slow scanners of later sections start before the first section that is not quiet
+        # and run while the other sections are checked
+        if [[ "$started" == false && -z "${SECTION_QUIET[$id]:-}" ]]; then
+            start_prestart_jobs "${selected[@]}"
+            started=true
+        fi
         section "$title" "$short"
         "$fn"
+        reap_leftovers "$short"
         section_end
     done
 }

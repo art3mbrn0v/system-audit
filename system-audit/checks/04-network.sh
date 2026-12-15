@@ -70,7 +70,7 @@ audit_listening_sockets() {
     bridge_ifaces=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(virbr|docker|br-|lxcbr|podman|cni)')
     bridge_ips=$(for bi in $bridge_ifaces; do ip -o addr show dev "$bi" 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'; done)
 
-    local -A rank=([Public]=1 [VM-bridge]=2 [Link-local]=3 [Multicast]=4 [Localhost]=5) count=()
+    local -A rank=([Public]=1 [VM-bridge]=2 [Link-local]=3 [Multicast]=4 [Localhost]=5) scope_count=()
     local netid local_addr proc port addr scope proc_name rows=() risky=()
     # Netid State Recv-Q Send-Q Local:Port Peer:Port Process
     while read -r netid _ _ _ local_addr _ proc; do
@@ -99,7 +99,7 @@ audit_listening_sockets() {
     printf '  %s%-5s %-28s %-6s %-11s %s%s\n' "$DIM" "Proto" "Address" "Port" "Scope" "Process" "$NC"
     for row in "${rows[@]}"; do
         IFS='|' read -r _ netid addr port scope proc_name <<< "$row"
-        count[$scope]=$(( ${count[$scope]:-0} + 1 ))
+        scope_count[$scope]=$(( ${scope_count[$scope]:-0} + 1 ))
         case "$scope" in
             Public)              style=$YELLOW ;;
             Localhost|Multicast) style=$DIM ;;
@@ -108,7 +108,7 @@ audit_listening_sockets() {
         printf '  %s%-5s %-28s %-6s %-11s %s%s\n' "$style" "$netid" "${addr:0:28}" "$port" "$scope" "$proc_name" "${style:+$NC}"
     done
 
-    log_pass "Listening sockets: ${count[Public]:-0} reachable from the network, ${count[VM-bridge]:-0} VM/container-bridge-only, ${count[Localhost]:-0} localhost-only, ${count[Multicast]:-0} multicast receivers."
+    log_pass "Listening sockets: ${scope_count[Public]:-0} reachable from the network, ${scope_count[VM-bridge]:-0} VM/container-bridge-only, ${scope_count[Localhost]:-0} localhost-only, ${scope_count[Multicast]:-0} multicast receivers."
     [[ ${#risky[@]} -gt 0 ]] && log_crit "Risky / unencrypted services listening on public interfaces:" "${risky[@]}"
 
     if matches ':5355[[:space:]].*systemd-resolve' "$ss_output"; then

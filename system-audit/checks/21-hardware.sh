@@ -1,36 +1,4 @@
-# Hardware devices, removable media, Wi-Fi and the local network.
-
-audit_devices() {
-    subsection "USB, Storage & PCI Devices"
-    if have lsusb; then
-        local usb suspicious
-        usb=$(lsusb 2>/dev/null)
-        note "USB devices: $(count_lines "$usb")"
-        sed -E 's/^Bus ([0-9]+) Device ([0-9]+): ID /  \1:\2  /' <<< "$usb"
-        suspicious=$(grep -Ei "rubber|ducky|badusb|keysmith|keystroke|wireless[ _]?sniffer|packet[ _]?sniffer|wifi[ _]?pineapple|lan[ _]?turtle|bash[ _]?bunny|pwnagotchi" <<< "$usb")
-        [[ -n "$suspicious" ]] && log_crit "USB devices matching known attack-tool names (keystroke injection / sniffing):" "$suspicious"
-    fi
-    have lspci && lspci 2>/dev/null | grep -Ei "VGA|Network|Ethernet|Wireless|Thunderbolt|RAID|SATA|NVMe" | head -n 10 | sed 's/^/  /'
-
-    have lsblk || return 0
-    lsblk -o NAME,SIZE,TYPE,TRAN,RM,MOUNTPOINT 2>/dev/null | sed 's/^/  /'
-    local dev mnt rm tran opts no_nosuid=() exec_allowed=()
-    while read -r dev; do
-        mnt=$(findmnt -rn -o TARGET "/dev/$dev" 2>/dev/null | head -n 1)
-        [[ -n "$mnt" ]] || continue
-        rm=$(lsblk -ndo RM "/dev/$dev" 2>/dev/null | tr -d ' ')
-        tran=$(lsblk -ndo TRAN "/dev/$dev" 2>/dev/null | tr -d ' ')
-        [[ "$rm" == "1" || "$tran" =~ ^(usb|mmc)$ || "$dev" == mmcblk* ]] || continue
-        opts=$(findmnt -n -o OPTIONS "$mnt" 2>/dev/null)
-        if [[ "$opts" != *nosuid* ]]; then
-            no_nosuid+=("${mnt} (/dev/${dev}): ${opts}")
-        elif [[ "$opts" != *noexec* ]]; then
-            exec_allowed+=("${mnt} (/dev/${dev})")
-        fi
-    done < <(lsblk -rno NAME 2>/dev/null)
-    [[ ${#no_nosuid[@]} -gt 0 ]] && log_warn "Removable media mounted without 'nosuid' (a SUID binary on it would run as its owner):" "${no_nosuid[@]}"
-    [[ ${#exec_allowed[@]} -gt 0 ]] && log_info "Removable media mounted nosuid but executable (fine for data cards; add noexec if you never run programs from them):" "${exec_allowed[@]}"
-}
+# Firmware updates, Bluetooth, Wi-Fi and the local network (devices on ports: 31-ports-media.sh).
 
 audit_bluetooth() {
     subsection "Bluetooth"
@@ -178,10 +146,9 @@ for d in devices:
 }
 
 section_hardware_and_lan() {
-    audit_devices
     audit_firmware_updates
     audit_bluetooth
     audit_wifi_and_lan
 }
 
-register_section hardware "Hardware Devices, Firmware Updates, Wi-Fi Security & Local Network Hosts" section_hardware_and_lan "Hardware & Wi-Fi"
+register_section hardware "Firmware Updates, Bluetooth, Wi-Fi Security & Local Network Hosts" section_hardware_and_lan "Firmware & Wi-Fi"

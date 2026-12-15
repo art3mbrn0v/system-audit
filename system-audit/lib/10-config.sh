@@ -14,7 +14,7 @@ umask 077
 # producer dies of SIGPIPE. Never test such a pipeline: capture the text, then use matches().
 set -o pipefail
 
-VERSION="5.0"
+VERSION="5.1"
 # Resolve sbin tools even when sudo/su did not set a root PATH (the $PATH audit checks the original)
 ORIGINAL_PATH="$PATH"
 PATH="/usr/local/sbin:/usr/sbin:/sbin:${PATH}"
@@ -30,10 +30,17 @@ FETCH_EXTERNAL_PASSWORDS=true
 REFRESH_EXTERNAL_PASSWORDS=false
 QUICK_MODE=false          # --quick: skip slow external scanners
 OFFLINE_MODE=false        # --offline: no outbound probes (host key fetch, LAN scan)
+THERMAL_TEST_SECONDS=0    # CPU load test length; 0 = off. Set by parse_args: 60 in a full
+                          # run, 0 with --quick or --no-thermal-test, SECONDS from --thermal-test=
+THERMAL_TEST_MODE=auto    # auto (full run; skipped on battery) | on (asked for) | off
 USE_COLOR=auto            # auto | always | never (--color / --no-color, NO_COLOR)
 REPORT_DIR="${AUDIT_ROOT}/reports"
 ONLY_SECTIONS=""
 SKIP_SECTIONS=""
+
+# Rotation reminders: user SSH keys and account passwords older than this are reported
+KEY_MAX_AGE_DAYS=365
+PASSWORD_MAX_AGE_DAYS=365
 
 # Detail lines shown per finding (terminal and report); the rest is summarized as "... N more"
 MAX_DETAILS=20
@@ -69,18 +76,73 @@ DICT_DOWNLOAD_TIMEOUT_SEC=300   # overall download budget: 5 minutes
 # Applications whose pending updates are named explicitly in the updates section
 KEY_APPS=("code" "google-chrome-stable" "firefox" "firefox-esr" "docker-ce" "docker-ce-cli" "docker-cli" "kubernetes1.34-client" "clamav")
 
-# Tools looked up in the pre-flight check. Optional ones are reported quietly: their checks
-# fall back to other sources (e.g. the journal instead of lastb) or do not apply here.
-TOOLS_TO_CHECK=(
-    "sudo" "systemctl" "journalctl" "ss" "sysctl" "ssh-keygen"
-    "crontab" "ip" "df" "awk" "grep" "sed" "find" "clamscan"
-    "freshclam" "chkrootkit" "nmcli" "nmap" "python3" "pwck" "grpck"
-    "who" "last" "curl" "cryptsetup" "unhide" "lsusb" "lsblk" "lspci"
-    "lynis" "needrestart" "debsums" "apt-get" "dnf" "rpm" "dpkg-query"
-    "trivy" "docker" "podman" "lastb" "lastlog" "lastlog2" "wget" "bluetoothctl"
-    "mokutil" "fwupdmgr" "flock" "gsettings" "ssh-keyscan" "smartctl"
+# Tools the audit runs, looked up in the pre-flight check:
+#   "tool|apt package|dnf package|kind|what the audit uses it for"
+# kind: base     part of every installation; reported when missing, never installed
+#       scan     an audit check runs it; offered for installation when missing
+#       context  only matters when the host uses it (Docker, Bluetooth ...); its checks fall
+#                back to other sources or do not apply, so it is never installed
+#       loadtest needed only by an opt-in test (--thermal-test); offered like a scanner when
+#                that test is requested, ignored otherwise
+# Package "-" means the tool does not exist in that distribution family (it is not
+# looked up there); an empty package name means no package is known for it.
+AUDIT_TOOLS=(
+    "sudo|sudo|sudo|base|sudo rules"
+    "systemctl|systemd|systemd|base|services, timers and units"
+    "journalctl|systemd|systemd|base|system and kernel logs"
+    "ss|iproute2|iproute|base|listening sockets"
+    "ip|iproute2|iproute|base|network interfaces and routes"
+    "sysctl|procps|procps-ng|base|kernel parameters"
+    "ssh-keygen|openssh-client|openssh-clients|base|SSH keys and saved host keys"
+    "df|coreutils|coreutils|base|disk space"
+    "who|coreutils|coreutils|base|logged-in users"
+    "awk|||base|text parsing"
+    "grep|grep|grep|base|text search"
+    "sed|sed|sed|base|text editing"
+    "find|findutils|findutils|base|filesystem scans"
+    "pwck|passwd|shadow-utils|base|account database consistency"
+    "grpck|passwd|shadow-utils|base|group database consistency"
+    "last|wtmpdb|util-linux|base|login history"
+    "lsblk|util-linux|util-linux|base|block devices"
+    "flock|util-linux|util-linux|base|one audit at a time"
+    "dpkg-query|dpkg|-|base|installed packages"
+    "apt-get|apt|-|base|package updates"
+    "dnf|-|dnf|base|package updates"
+    "rpm|-|rpm|base|installed packages"
+    "clamscan|clamav|clamav|scan|malware scan (ClamAV)"
+    "freshclam|clamav-freshclam|clamav-update|scan|ClamAV signature updates"
+    "chkrootkit|chkrootkit|chkrootkit|scan|rootkit scan"
+    "unhide|unhide|unhide|scan|hidden process scan"
+    "lynis|lynis|lynis|scan|hardening audit (Lynis)"
+    "debsums|debsums|-|scan|changed package files"
+    "debsecan|debsecan|-|scan|known CVEs in installed packages"
+    "needrestart|needrestart|-|scan|services still running outdated libraries"
+    "nmap|nmap|nmap|scan|LAN host scan"
+    "smartctl|smartmontools|smartmontools|scan|disk health (SMART)"
+    "fwupdmgr|fwupd|fwupd|scan|firmware updates (LVFS)"
+    "cryptsetup|cryptsetup-bin|cryptsetup|scan|disk encryption (LUKS)"
+    "lsusb|usbutils|usbutils|scan|USB devices"
+    "lspci|pciutils|pciutils|scan|PCI devices"
+    "ssh-keyscan|openssh-client|openssh-clients|scan|live SSH host keys"
+    "curl|curl|curl|scan|weak-password list download"
+    "python3|python3|python3|scan|weak-password scan, firmware data"
+    "openssl|openssl|openssl|scan|key and certificate checks"
+    "modinfo|kmod|kmod|base|kernel module information"
+    "logrotate|logrotate|logrotate|scan|log rotation check"
+    "stress-ng|stress-ng|stress-ng|loadtest|CPU load for --thermal-test"
+    "crontab|cron|cronie|context|cron jobs"
+    "mokutil|mokutil|mokutil|context|Secure Boot keys (UEFI only)"
+    "nmcli|network-manager|NetworkManager|context|Wi-Fi profiles"
+    "bluetoothctl|bluez|bluez|context|Bluetooth state"
+    "gsettings|libglib2.0-bin|glib2|context|desktop screen lock"
+    "docker|||context|Docker containers"
+    "podman|podman|podman|context|Podman containers"
+    "trivy|||context|code and image vulnerability scan (https://trivy.dev)"
+    "wget|wget|wget|context|download fallback for curl"
+    "lastb|||context|failed logins (the journal is used instead)"
+    "lastlog|||context|last login per account"
+    "lastlog2|||context|last login per account"
 )
-OPTIONAL_TOOLS=" trivy docker podman lastb lastlog lastlog2 wget bluetoothctl mokutil fwupdmgr gsettings nmcli smartctl "
 
 # --- Presentation (set by init_presentation, see lib/20-output.sh) ---
 RED="" GREEN="" YELLOW="" BLUE="" CYAN="" BOLD="" DIM="" NC=""

@@ -50,14 +50,6 @@ storage_error_summary() {
         END { for (d in n) printf "%s\t%d\t%s\n", d, n[d], last[d] }' | sort
 }
 
-# is_removable_device NAME: USB / SD-card / removable block device (sdb, mmcblk0, mmc0 ...)
-is_removable_device() {
-    local name=$1 info
-    [[ "$name" == mmc* ]] && return 0
-    info=$(lsblk -dno TRAN,RM "/dev/${name%%p[0-9]*}" 2>/dev/null)
-    [[ "$info" == usb* || "$info" =~ [[:space:]]1$ ]]
-}
-
 audit_disk_smart() {
     subsection "Disk Health (SMART)"
     local disks dev tran out problems summary failing=() checked=0
@@ -104,7 +96,7 @@ audit_kernel_storage_errors() {
     subsection "Storage & Machine-Check Errors in the Kernel Log (last 7 days)"
     have journalctl || return 0
     local log summary dev count last internal=() removable=()
-    log=$(journalctl -k --since "7 days ago" --no-pager -o short 2>/dev/null)
+    log=$(journalctl _TRANSPORT=kernel --since "7 days ago" --no-pager -o short 2>/dev/null)
     summary=$(storage_error_summary "$log")
     if [[ -z "$summary" ]]; then
         log_pass "No disk I/O, filesystem or machine-check errors in the kernel log."
@@ -117,7 +109,7 @@ audit_kernel_storage_errors() {
             internal+=("${dev}: ${count} error(s), last: ${last}")
         fi
     done <<< "$summary"
-    [[ ${#internal[@]} -gt 0 ]] && log_warn --fix "journalctl -k -g 'I/O error|EXT4-fs error|Hardware Error' --since '7 days ago'" \
+    [[ ${#internal[@]} -gt 0 ]] && log_warn --fix "journalctl _TRANSPORT=kernel -g 'I/O error|EXT4-fs error|Hardware Error' --since '7 days ago'" \
         "Internal disk, filesystem or CPU/memory errors in the kernel log (early sign of failing hardware or corruption):" "${internal[@]}"
     [[ ${#removable[@]} -gt 0 ]] && log_info "I/O errors on removable media (worn card, loose cable or unsafe removal):" "${removable[@]}"
 }

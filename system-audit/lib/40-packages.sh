@@ -24,12 +24,20 @@ pkg_owner() {
     esac
 }
 
+# pkg_install PACKAGE: install without recommended / weak dependencies (smartmontools and
+# debsecan would otherwise pull in a mail server) and without debconf questions
 pkg_install() {
     case "$PKG_MGR" in
-        apt) apt-get install -y "$1" 2>/dev/null ;;
-        dnf) dnf install -y "$1" 2>/dev/null ;;
+        apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "$1" ;;
+        dnf) dnf install -y -q --setopt=install_weak_deps=False "$1" ;;
         *)   return 1 ;;
     esac
+}
+
+# The APT package index is older than a day (installing from it may fail with 404 errors)
+pkg_index_stale() {
+    [[ "$PKG_MGR" == apt ]] || return 1
+    [[ -z "$(find /var/lib/apt/lists -maxdepth 1 -name '*InRelease' -mmin -1440 -print -quit 2>/dev/null)" ]]
 }
 
 # Pending upgrades, queried once per run: "name<TAB>origin" per package.

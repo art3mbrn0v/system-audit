@@ -141,26 +141,6 @@ audit_package_integrity() {
     fi
 }
 
-audit_rotated_logs() {
-    subsection "Rotated Logs (/var/log)"
-    local listing count total_bytes
-    # "size path" of rotated/compressed archives
-    listing=$(find /var/log -type f \( -name "*.gz" -o -name "*.1" -o -name "*.old" \) -size +0 -printf '%s %p\n' 2>/dev/null)
-    if [[ -z "$listing" ]]; then
-        note "No rotated log archives in /var/log."
-        return 0
-    fi
-    count=$(count_lines "$listing")
-    total_bytes=$(awk '{s += $1} END {print s + 0}' <<< "$listing")
-    echo -e "  ${count} rotated/compressed log file(s) occupy ${CYAN}$(human_size "$total_bytes")${NC}."
-    if [[ "$CLEAN_CACHE" == true ]]; then
-        # Only archives older than 14 days: recent logs stay available for incident investigation
-        local old_bytes
-        old_bytes=$(find /var/log -type f \( -name "*.gz" -o -name "*.1" -o -name "*.old" \) -mtime +14 -printf '%s\n' -delete 2>/dev/null | awk '{s += $1} END {print s + 0}')
-        echo -e "  ${GREEN}Removed archives older than 14 days: $(human_size "$old_bytes") reclaimed.${NC}"
-    fi
-}
-
 audit_luks_keyfiles_in_tmp() {
     subsection "LUKS Keyfiles in Temporary Directories (/tmp, /var/tmp, /dev/shm)"
     local found=() target dev key_path kfile mode cand
@@ -210,7 +190,6 @@ section_filesystem() {
     audit_temp_and_home_dirs
     audit_world_writable_dirs
     audit_package_integrity
-    audit_rotated_logs
     audit_luks_keyfiles_in_tmp
     audit_orphaned_files
 }

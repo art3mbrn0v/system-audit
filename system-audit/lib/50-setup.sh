@@ -12,6 +12,12 @@ register_section() {   # register_section ID TITLE FUNCTION [SHORT_TITLE]
 declare -A SECTION_PRESTART=()
 register_prestart() { SECTION_PRESTART[$1]=$2; }
 
+# register_quiet ID: section ID measures the machine at rest (temperatures, load test). Quiet
+# sections come first in the run order (file prefix 00) and run before the background
+# scanners of register_prestart start.
+declare -A SECTION_QUIET=()
+register_quiet() { SECTION_QUIET[$1]=1; }
+
 list_sections() {
     local entry id title fn _short
     echo "Sections (ids for --only / --skip):"
@@ -19,6 +25,18 @@ list_sections() {
         IFS='|' read -r id title fn _short <<< "$entry"
         printf '  %-12s %s\n' "$id" "$title"
     done
+}
+
+# resolve_thermal_test: the load test is part of a full run; --quick, --no-thermal-test or a
+# section filter without "thermal" turn it off, --thermal-test turns it on in any mode
+resolve_thermal_test() {
+    case "$THERMAL_TEST_MODE" in
+        on)   ;;
+        off)  THERMAL_TEST_SECONDS=0 ;;
+        auto) [[ "$QUICK_MODE" == true ]] && THERMAL_TEST_SECONDS=0 || THERMAL_TEST_SECONDS=60 ;;
+    esac
+    section_selected thermal || THERMAL_TEST_SECONDS=0
+    return 0
 }
 
 section_selected() {
@@ -58,6 +76,16 @@ parse_args() {
             --refresh-dict)     REFRESH_EXTERNAL_PASSWORDS=true ;;
             --quick)            QUICK_MODE=true ;;
             --offline)          OFFLINE_MODE=true ;;
+            --thermal-test)     THERMAL_TEST_MODE=on; THERMAL_TEST_SECONDS=60 ;;
+            --no-thermal-test)  THERMAL_TEST_MODE=off ;;
+            --thermal-test=*)
+                THERMAL_TEST_MODE=on
+                THERMAL_TEST_SECONDS=${1#*=}
+                if [[ ! "$THERMAL_TEST_SECONDS" =~ ^[0-9]+$ ]] || (( THERMAL_TEST_SECONDS < 10 || THERMAL_TEST_SECONDS > 900 )); then
+                    echo "Error: --thermal-test=SECONDS needs a number from 10 to 900." >&2
+                    exit 2
+                fi
+                ;;
             --no-color)         USE_COLOR=never ;;
             --color)            USE_COLOR=always ;;
             --report-dir|--only|--skip|--exclude)
@@ -80,6 +108,7 @@ parse_args() {
         shift
     done
     validate_section_ids
+    resolve_thermal_test
 
     DICT_CACHE_DIR="${REPORT_DIR}/password-dict-cache"
     DICT_FILE="${DICT_CACHE_DIR}/combined-dict.txt"
@@ -182,72 +211,138 @@ print_banner() {
 
 # --- Pre-flight -----------------------------------------------------------------
 install_tool_package() {   # install_tool_package PACKAGE [SERVICE]
-    local pkg="$1" service="${2:-}"
-    if with_spinner "Installing ${pkg} via ${PKG_MGR}" pkg_install "$pkg" > /dev/null; then
+    local pkg="$1" service="${2:-}" out="$WORK_DIR/install-${1}.log"
+    if with_spinner "Installing ${pkg} via ${PKG_MGR}" pkg_install "$pkg" > "$out" 2>&1; then
         log_pass "Package '${pkg}' installed successfully."
         AUDIT_INSTALLED_PKGS["$pkg"]=1
         if [[ "$AUTO_RESTART_SERVICES" == true && -n "$service" ]]; then
             restart_service "$service" "after package installation"
         fi
     else
-        log_warn "Failed to install package '${pkg}' via ${PKG_MGR}."
+        # The package manager's own reason, e.g. "Unable to locate package" or a held lock
+        log_warn "Failed to install package '${pkg}' via ${PKG_MGR}:" \
+            "$(grep -E '^(E|Error):' "$out" 2>/dev/null | tail -n 2 | grep . || tail -n 1 "$out" 2>/dev/null)"
     fi
+}
+
+# preflight_scan: look up every AUDIT_TOOLS entry, fill TOOL_FOUND and the PREFLIGHT_* lists.
+# Missing entries are "tool|package|purpose"; PREFLIGHT_INSTALL holds the packages to offer.
+PREFLIGHT_FOUND=0
+PREFLIGHT_TOTAL=0
+PREFLIGHT_MISSING_BASE=()
+PREFLIGHT_MISSING_SCAN=()
+PREFLIGHT_OPTIONAL=()
+PREFLIGHT_INSTALL=()
+
+preflight_scan() {
+    local entry tool apt_pkg dnf_pkg kind purpose pkg
+    PREFLIGHT_FOUND=0
+    PREFLIGHT_TOTAL=0
+    PREFLIGHT_MISSING_BASE=()
+    PREFLIGHT_MISSING_SCAN=()
+    PREFLIGHT_OPTIONAL=()
+    PREFLIGHT_INSTALL=()
+    for entry in "${AUDIT_TOOLS[@]}"; do
+        IFS='|' read -r tool apt_pkg dnf_pkg kind purpose <<< "$entry"
+        case "$PKG_MGR" in
+            apt) pkg=$apt_pkg ;;
+            dnf) pkg=$dnf_pkg ;;
+            *)   pkg="" ;;
+        esac
+        # Tools of the other distribution family (dnf on Debian, debsums on Fedora) do not apply
+        [[ "$pkg" == - ]] && continue
+        PREFLIGHT_TOTAL=$((PREFLIGHT_TOTAL + 1))
+        if command -v "$tool" &>/dev/null; then
+            TOOL_FOUND["$tool"]=1
+            PREFLIGHT_FOUND=$((PREFLIGHT_FOUND + 1))
+            continue
+        fi
+        TOOL_FOUND["$tool"]=0
+        # Tools of an opt-in test count only when that test was requested
+        if [[ "$kind" == loadtest ]]; then
+            [[ "${THERMAL_TEST_SECONDS:-0}" -gt 0 ]] && kind=scan || kind=context
+        fi
+        case "$kind" in
+            context) PREFLIGHT_OPTIONAL+=("$tool") ;;
+            scan)
+                PREFLIGHT_MISSING_SCAN+=("${tool}|${pkg}|${purpose}")
+                if [[ -n "$pkg" && " ${PREFLIGHT_INSTALL[*]} " != *" ${pkg} "* ]]; then
+                    PREFLIGHT_INSTALL+=("$pkg")
+                fi
+                ;;
+            *) PREFLIGHT_MISSING_BASE+=("${tool}|${pkg}|${purpose}") ;;
+        esac
+    done
+}
+
+# ask_yes_no QUESTION: one key press, "y" means yes, anything else (or 2 minutes of silence)
+# means no. Asked only in interactive runs; the key is read from the terminal itself, so
+# piped input cannot answer it.
+ask_yes_no() {
+    [[ "$STDOUT_IS_TTY" == true && -t 0 ]] || return 1
+    local answer=""
+    printf '  %s?%s %s %s[y/N]%s ' "$C_WARN" "$NC" "$1" "$BOLD" "$NC"
+    read -r -s -n 1 -t 120 answer < /dev/tty
+    if [[ "$answer" == [Yy] ]]; then
+        printf 'yes\n'
+        return 0
+    fi
+    printf 'no\n'
+    return 1
+}
+
+# pkg_install_hint PACKAGE...: the command that installs the packages the way --install does
+pkg_install_hint() {
+    case "$PKG_MGR" in
+        apt) echo "apt install --no-install-recommends $*" ;;
+        dnf) echo "dnf install --setopt=install_weak_deps=False $*" ;;
+    esac
+}
+
+install_missing_tools() {
+    step "Installing missing audit tools"
+    pkg_index_stale && refresh_step "APT package index (older than a day)" apt-get update -qq
+    local pkg tool
+    for pkg in "${PREFLIGHT_INSTALL[@]}"; do
+        case "$pkg" in
+            clamav|clamav-freshclam) install_tool_package "$pkg" clamav-freshclam ;;
+            *) install_tool_package "$pkg" ;;
+        esac
+    done
+    # Look the tools up again: one package can bring several (clamav also brings freshclam)
+    for tool in "${!TOOL_FOUND[@]}"; do
+        [[ "${TOOL_FOUND[$tool]}" -eq 0 ]] && command -v "$tool" &>/dev/null && TOOL_FOUND["$tool"]=1
+    done
+    return 0
 }
 
 preflight_tools() {
     printf '\n%s%s%s\n' "$BOLD$BLUE" "$(rule_title "Pre-flight: tools")" "$NC"
-    local tool found=0 missing=() optional=() scanner_pkgs=() pkg
-
-    for tool in "${TOOLS_TO_CHECK[@]}"; do
-        if command -v "$tool" &>/dev/null; then
-            TOOL_FOUND["$tool"]=1
-            found=$((found + 1))
-        else
-            TOOL_FOUND["$tool"]=0
-        fi
-    done
     detect_pkg_mgr
-
-    for tool in "${TOOLS_TO_CHECK[@]}"; do
-        [[ "${TOOL_FOUND[$tool]}" -eq 1 ]] && continue
-        # The other distribution family's package tools are not "missing"
-        case "$PKG_MGR:$tool" in
-            apt:dnf|apt:rpm|dnf:apt-get|dnf:dpkg-query|dnf:debsums) continue ;;
-        esac
-        if [[ "$OPTIONAL_TOOLS" == *" ${tool} "* ]]; then
-            optional+=("$tool")
-            continue
-        fi
-        missing+=("$tool")
-        case "$tool" in
-            clamscan|freshclam) [[ " ${scanner_pkgs[*]} " == *" clamav "* ]] || scanner_pkgs+=("clamav") ;;
-            chkrootkit|nmap|lynis|needrestart|debsums|unhide) scanner_pkgs+=("$tool") ;;
-        esac
-    done
+    preflight_scan
 
     printf '  %s[ OK ]%s %d of %d tools available, package manager: %s%s%s\n' "$C_OK" "$NC" \
-        "$found" "${#TOOLS_TO_CHECK[@]}" "$CYAN" "${PKG_MGR:-none}" "$NC"
-    [[ ${#missing[@]} -gt 0 ]] && printf '  %s[MISS]%s %s (their checks are skipped)\n' "$C_WARN" "$NC" "${missing[*]}"
-    [[ ${#optional[@]} -gt 0 ]] && note "Optional, not installed: ${optional[*]}"
+        "$PREFLIGHT_FOUND" "$PREFLIGHT_TOTAL" "$CYAN" "${PKG_MGR:-none}" "$NC"
+    local entry tool pkg purpose
+    if [[ ${#PREFLIGHT_MISSING_BASE[@]} -gt 0 || ${#PREFLIGHT_MISSING_SCAN[@]} -gt 0 ]]; then
+        printf '  %s[MISS]%s Missing tools (the checks that need them are skipped):\n' "$C_WARN" "$NC"
+        for entry in "${PREFLIGHT_MISSING_BASE[@]}" "${PREFLIGHT_MISSING_SCAN[@]}"; do
+            IFS='|' read -r tool pkg purpose <<< "$entry"
+            printf '         %-12s %s%-16s%s %s\n' "$tool" "$CYAN" "${pkg:-(no package)}" "$NC" "$purpose"
+        done
+    fi
+    [[ ${#PREFLIGHT_OPTIONAL[@]} -gt 0 ]] && note "Not installed, used only when present: ${PREFLIGHT_OPTIONAL[*]}"
+    [[ ${#PREFLIGHT_INSTALL[@]} -gt 0 && -n "$PKG_MGR" ]] || return 0
 
-    if [[ ${#scanner_pkgs[@]} -gt 0 ]]; then
-        if [[ "$INSTALL_MISSING_PKGS" == true && -n "$PKG_MGR" ]]; then
-            step "Installing missing security tools (--install)"
-            for pkg in "${scanner_pkgs[@]}"; do
-                if [[ "$pkg" == "clamav" ]]; then
-                    install_tool_package clamav clamav-freshclam
-                else
-                    install_tool_package "$pkg"
-                fi
-            done
-            # Re-resolve: e.g. the 'clamav' package provides clamscan/freshclam
-            for tool in "${missing[@]}"; do
-                command -v "$tool" &>/dev/null && TOOL_FOUND["$tool"]=1
-            done
-        elif [[ -n "$PKG_MGR" ]]; then
-            printf '  %s%s install:%s sudo %s install %s  %s(or run with --install)%s\n' "$GREEN" "$G_FIX" "$NC" \
-                "$PKG_MGR" "${scanner_pkgs[*]}" "$DIM" "$NC"
-        fi
+    if [[ "$INSTALL_MISSING_PKGS" != true ]] \
+       && ask_yes_no "Install the missing package(s) now: ${PREFLIGHT_INSTALL[*]}?"; then
+        INSTALL_MISSING_PKGS=true
+    fi
+    if [[ "$INSTALL_MISSING_PKGS" == true ]]; then
+        install_missing_tools
+    else
+        printf '  %s%s install:%s sudo %s  %s(or run with --install)%s\n' "$GREEN" "$G_FIX" "$NC" \
+            "$(pkg_install_hint "${PREFLIGHT_INSTALL[@]}")" "$DIM" "$NC"
     fi
 }
 

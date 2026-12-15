@@ -4,10 +4,53 @@
 # program, interpreters opening a socket and spawning a shell or pty
 REVERSE_SHELL_RE='/dev/(tcp|udp)/|(^|[ /])(nc|ncat|netcat)(\.[a-z]+)? .*-(e|c) |socat .*(exec|system):|python[0-9.]* .*-c .*(socket|pty\.spawn)|perl .*-e .*socket|php .*-r .*(fsockopen|socket)|ruby .*-rsocket|mkfifo .*\| *(nc|ncat|netcat) '
 
+# Program names of common crypto-miners and mass scanners. They are matched against the binary
+# that actually runs (/proc/PID/exe), not the command line: an argument such as
+# "--name sysupdate" or a file being edited is no indicator, and a script named like a miner
+# runs its interpreter.
+MINER_NAMES_RE='^(xmrig[-a-z]*|minerd|cgminer|cpuminer[-a-z]*|kworkerds|masscan|zmap|kinsing|sysupdate)$'
+# A mining pool address: the one argument every miner needs, whatever its binary is called
+MINING_POOL_RE='stratum[0-9]*\+(tcp|ssl|tls)://'
+
+# miner_processes [PROC_DIR]: "user PID binary [command line]" for every process whose binary
+# has a miner or mass-scanner name, or whose command line names a mining pool
+miner_processes() {
+    local proc=${1:-/proc} dir pid target args
+    for dir in "$proc"/[0-9]*; do
+        pid=${dir##*/}
+        [[ "$pid" == "$BASHPID" ]] && continue
+        # Kernel threads and (without root) other users' processes have no readable binary
+        target=$(readlink "$dir/exe" 2>/dev/null)
+        target=${target% (deleted)}
+        args=$(tr '\0' ' ' 2>/dev/null < "$dir/cmdline")
+        args=${args% }
+        if [[ "${target##*/}" =~ $MINER_NAMES_RE || "$args" =~ $MINING_POOL_RE ]]; then
+            printf '%s %s %s [%s]\n' "$(stat -c %U "$dir" 2>/dev/null)" "$pid" "${target:-?}" "$args"
+        fi
+    done
+}
+
+# without_descendants PID: drop PID and its descendants from `ps -eo user=,pid=,ppid=,args=`
+# text on stdin; prints "user pid args" lines
+without_descendants() {
+    awk -v root="$1" '
+        { user[NR] = $1; pid[NR] = $2; parent[$2] = $3; a = $0
+          sub(/^[ \t]*[^ \t]+[ \t]+[0-9]+[ \t]+[0-9]+[ \t]*/, "", a); args[NR] = a }
+        END {
+            for (i = 1; i <= NR; i++) {
+                own = 0
+                for (q = pid[i]; q != "" && q + 0 > 1 && depth++ < 64; q = parent[q]) if (q == root) { own = 1; break }
+                depth = 0
+                if (!own) print user[i] " " pid[i] " " args[i]
+            }
+        }'
+}
+
 section_processes() {
-    # One snapshot for all pattern checks (without the audit's own processes)
+    # One snapshot for all pattern checks, without the audit's own processes. They are told
+    # apart by parentage, not by name: a process could call itself "system-audit" to hide.
     local snapshot
-    snapshot=$(ps -eo user,pid,args 2>/dev/null | grep -v "system-audit")
+    snapshot=$(ps -eo user=,pid=,ppid=,args= 2>/dev/null | without_descendants "$$")
 
     subsection "Suspicious Processes"
     local exe target pid temp_procs=()
@@ -24,7 +67,7 @@ section_processes() {
     fi
 
     local hits
-    hits=$(grep -Ei "xmrig|minerd|cgminer|cpuminer|kworkerds|stratum|masscan|zmap|kinsing|sysupdate" <<< "$snapshot")
+    hits=$(miner_processes)
     if [[ -n "$hits" ]]; then
         log_crit "Known crypto-miner or mass-scanner processes:" "$hits"
     else

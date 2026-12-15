@@ -124,8 +124,8 @@ audit_auth_logs() {
             log_pass "No crash, OOM or kernel-fault entries in the journal (last 24h)."
         fi
 
-        denied=$(journalctl -k --since "24 hours ago" --no-pager -o cat -g 'apparmor="DENIED"' 2>/dev/null | grep -c .)
-        [[ "$denied" -gt 0 ]] && log_info "AppArmor logged ${denied} DENIED event(s) in 24h (review: journalctl -k -g 'apparmor=\"DENIED\"')."
+        denied=$(journalctl _TRANSPORT=kernel --since "24 hours ago" --no-pager -o cat -g 'apparmor="DENIED"' 2>/dev/null | grep -c .)
+        [[ "$denied" -gt 0 ]] && log_info "AppArmor logged ${denied} DENIED event(s) in 24h (review: journalctl _TRANSPORT=kernel --since yesterday -g 'apparmor=\"DENIED\"')."
     fi
 
     local logfile hits
