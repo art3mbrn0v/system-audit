@@ -31,6 +31,25 @@ detect_hidden_pids() {
     done
 }
 
+# hidden_from_listing: processes that exist by number but are missing from the /proc listing
+# (pid_probe.py stats every possible PID). Sets PID_PROBE_LIMIT and the HIDDEN_FROM_LISTING
+# array; call it directly, not in $(...), so both reach the caller.
+PID_PROBE_LIMIT=""
+HIDDEN_FROM_LISTING=()
+hidden_from_listing() {
+    local args=(--root "$$") out pid comm uid ppid user
+    [[ "$QUICK_MODE" == true ]] && args+=(--quick)
+    HIDDEN_FROM_LISTING=()
+    out=$(timeout 120 python3 -I "${AUDIT_LIB}/pid_probe.py" "${args[@]}" 2>/dev/null)
+    PID_PROBE_LIMIT=$(awk '$1 == "limit" {print $2; exit}' <<< "$out")
+    while IFS=$'\t' read -r pid comm uid ppid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        user=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1)
+        HIDDEN_FROM_LISTING+=("PID ${pid} (comm: ${comm}, user: ${user:-$uid}, parent PID ${ppid}): missing from the /proc listing")
+    done <<< "$out"
+    return 0
+}
+
 # still_hidden PID: alive, missing from the ps process list (which reads the /proc directory)
 # and not one of our own helpers. 'ps -p' is not used: it opens /proc/PID directly and would
 # see a process that a rootkit hides only from directory listings.
@@ -83,13 +102,25 @@ audit_kernel_modules_taint() {
 }
 
 section_rootkit_indicators() {
-    subsection "Hidden Processes (/proc vs ps, unhide)"
-    local hidden unhide_out
-    hidden=$(detect_hidden_pids)
-    if [[ -n "$hidden" ]]; then
-        log_crit "Hidden processes (in /proc, invisible to ps, still alive after re-check):" "$hidden"
+    subsection "Hidden Processes (PID probe, /proc vs ps, unhide)"
+    # Two ways to hide: a rootkit removes the process from directory listings (kernel getdents
+    # hook or LD_PRELOAD readdir hook: ps, top and find all miss it, but /proc/PID still opens
+    # by number), or a replaced ps binary leaves it out of its own output.
+    local hidden=() line unhide_out
+    if have python3; then
+        hidden_from_listing
+        hidden+=("${HIDDEN_FROM_LISTING[@]}")
+    fi
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && hidden+=("${line}: missing from the ps output")
+    done < <(detect_hidden_pids)
+    if [[ ${#hidden[@]} -gt 0 ]]; then
+        log_crit --fix "boot a live USB and check the disk offline (chkrootkit -r /mnt, rkhunter --rootdir); reinstall if confirmed" \
+            "Hidden processes (alive and still hidden after a second look):" "${hidden[@]}"
+    elif have python3; then
+        log_pass "No hidden processes: every PID below ${PID_PROBE_LIMIT:-pid_max} that opens by number is in the /proc listing, and ps shows them all."
     else
-        log_pass "Every /proc PID is visible to ps (no hidden processes)."
+        log_pass "Every /proc PID is visible to ps (python3 is missing: the probe by number was skipped)."
     fi
     if have unhide && slow_scan "unhide hidden-process scan"; then
         # The other sections ran in parallel, so their short-lived helpers may be reported as

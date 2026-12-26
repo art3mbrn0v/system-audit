@@ -14,7 +14,7 @@ umask 077
 # producer dies of SIGPIPE. Never test such a pipeline: capture the text, then use matches().
 set -o pipefail
 
-VERSION="5.1"
+VERSION="5.2"
 # Resolve sbin tools even when sudo/su did not set a root PATH (the $PATH audit checks the original)
 ORIGINAL_PATH="$PATH"
 PATH="/usr/local/sbin:/usr/sbin:/sbin:${PATH}"
@@ -130,6 +130,10 @@ AUDIT_TOOLS=(
     "modinfo|kmod|kmod|base|kernel module information"
     "logrotate|logrotate|logrotate|scan|log rotation check"
     "stress-ng|stress-ng|stress-ng|loadtest|CPU load for --thermal-test"
+    "getcap|libcap2-bin|libcap|base|file capabilities"
+    "certutil|libnss3-tools|nss-tools|context|root certificates added inside browsers"
+    "flatpak|flatpak|flatpak|context|Flatpak applications"
+    "snap|snapd|snapd|context|Snap packages"
     "crontab|cron|cronie|context|cron jobs"
     "mokutil|mokutil|mokutil|context|Secure Boot keys (UEFI only)"
     "nmcli|network-manager|NetworkManager|context|Wi-Fi profiles"

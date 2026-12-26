@@ -1,6 +1,6 @@
 # system-audit
 
-A security and health check of a Linux machine in a single run: 33 sections, about 105 checks, a score from 0 to 100 and a Markdown report. By default the script changes nothing on the system; it only inspects and writes a report.
+A security and health check of a Linux machine in a single run: 37 sections, about 125 checks, a score from 0 to 100 and a Markdown report. By default the script changes nothing on the system; it only inspects and writes a report.
 
 Built for Debian and Ubuntu, mostly works on Fedora as well. Requires bash 4.4 or newer.
 
@@ -33,9 +33,30 @@ Exit code: 0 if there are no critical findings, 1 if there are, 2 on a usage err
 
 ## What is checked
 
-Security: firewall and listening ports, SSH server and client, saved SSH host keys, keys and certificates, accounts, passwords and sudo, PAM, file permissions, SUID files, persistence (cron, timers, services, autostart, udev), processes and rootkit indicators, containers, packages, repositories and their signing keys, updates, boot chain, kernel hardening, CPU hardware flaws, known CVEs in installed packages, DNS, Wi-Fi, logging, disk encryption, screen lock, secrets stored in plain files, the age of SSH keys and passwords, devices on USB ports and the contents of removable media, and the settings of installed packages (which repositories automatic updates cover, the Docker daemon, printing, rarely used kernel protocol modules).
+Security: firewall and listening ports, SSH server and client, saved SSH host keys, keys and certificates, accounts, passwords and sudo, PAM, file permissions, SUID files, persistence (cron, timers, services, autostart, udev), processes and rootkit indicators, containers, packages, repositories and their signing keys, updates, boot chain, kernel hardening, CPU hardware flaws, known CVEs in installed packages, DNS, Wi-Fi, logging, disk encryption, screen lock, secrets stored in plain files, the age of SSH keys and passwords, devices on USB ports and the contents of removable media, the settings of installed packages (which repositories automatic updates cover, the Docker daemon, printing, rarely used kernel protocol modules), browser extensions and policies, remote-desktop and remote-support tools, programs using the camera or microphone, software installed outside the package manager, root certificates added to the trust store, file capabilities, polkit rules, shared folders (NFS, Samba), whether the firewall covers IPv6, and backups.
 
 Health: temperatures and an optional load test, disk SMART data, storage and machine-check errors in the kernel log, filesystem error records, memory error counters, battery wear, disk space, failed services, time synchronisation, SSD TRIM, and the logs themselves: errors by source, sources that flood the journal, kernel warnings, firewall blocks, journal persistence and integrity, and log rotation.
+
+### Directories and programs root trusts
+
+Root runs, loads or reads files from a fixed set of places: systemd units, `/etc/profile.d`, `/etc/sudoers.d`, `/etc/pam.d`, APT sources and keys, cron, udev and polkit rules, `/boot`, kernel modules, `/usr/local/bin` and more (`ROOT_TRUSTED_DIRS` in `checks/06-filesystem.sh`). Whoever can change one of them can become root. The audit checks that only root can write each of these directories, every directory above it up to `/` (renaming a parent swaps the whole tree), the files in them and the targets of their symlinks. It does the same for every program a root service starts (from `ExecStart`, `ExecStartPre`, `ExecStartPost`) and every command in root's cron files. Home directories are checked separately: writable by others is critical, readable by everyone is a note.
+
+### Processes: hidden, detached and zombie
+
+- Hidden: a rootkit removes a process from the `/proc` listing, so `ps`, `top` and `find` miss it, but `/proc/PID` still opens by number. The audit opens every possible PID (up to the last one handed out, or the whole range once the counter has wrapped) and compares the result with the listing and with `ps`. A process counts only if it is still hidden a second later. `unhide` runs as a second opinion in a full run.
+- Detached: a process whose parent has exited belongs to PID 1 or to the user's systemd. Services, desktop applications and containers live that way on purpose and are skipped. A process outside every systemd unit, or a detached program from outside the package-managed paths, is a warning; processes left by an ended login session (`tmux`, `screen`) or a closed terminal are a note.
+- Zombies are grouped by parent. A few are a note; 50 in all, or 20 under one parent, are a warning, because that parent does not collect its finished children.
+
+### Backups
+
+The audit looks for backup jobs in systemd timers, cron files, Deja Dup and Timeshift or Snapper, and reports the age of the newest successful run; older than 7 days is a warning. A backup made by hand leaves no trace the audit can see. Let the backup script mark its success instead:
+
+```bash
+sudo mkdir -p /var/lib/system-audit/backup-stamps
+sudo touch /var/lib/system-audit/backup-stamps/usb-drive     # at the end of a good backup
+```
+
+The modification time of each file in that folder counts as the time of the last good backup.
 
 ### Saved SSH host keys
 
@@ -97,6 +118,8 @@ system-audit/lib/
   50-setup.sh              arguments, lock, banner, pre-flight and tool installation, --fix, --update-db
   90-main.sh               run order
   weak_passwords.py        dictionary check of /etc/shadow hashes
+  browser_extensions.py    browser extensions and enterprise policies (metadata only)
+  pid_probe.py             finds processes missing from the /proc listing
 system-audit/checks/NN-*.sh  one section per file; the number sets the order
 tests/run-tests.sh         unit tests of the pure functions + shellcheck
 ```
@@ -129,4 +152,4 @@ The whole script can be run without real root like this:
 unshare -r bash system-audit.sh --quick --report-dir /path/to/test-reports
 ```
 
-In this mode root-owned files show up as owned by `nobody`, and systemctl and the firewall are unreachable, so some findings are false. That is good enough to check the output and catch bash errors, not to assess the system.
+In this mode root-owned files show up as owned by `nobody`, and systemctl and the firewall are unreachable, so some findings are false. The checks of trusted directories and home directories notice this and skip themselves. That is good enough to check the output and catch bash errors, not to assess the system.

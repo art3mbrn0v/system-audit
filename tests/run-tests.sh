@@ -559,6 +559,156 @@ evil      300     1 /tmp/system-audit -e /bin/sh'
 assert_eq "own processes dropped by parentage" "evil 300 /tmp/system-audit -e /bin/sh" "$(without_descendants 100 <<< "$PS_OWN")"
 assert_eq "processes a section left running" $'101 sleep 30\n107 orphan-of-zombie' "$(leftover_processes "$PS_SAMPLE" 100 "102 104")"
 
+# --- Browser extensions and policies ---------------------------------------------------------
+fake_home="$TMP_DIR/browser-home"
+mkdir -p "$fake_home/.config/google-chrome/Default/Extensions/abc/1.0_0" "$fake_home/.mozilla/firefox/p1.default"
+cat > "$fake_home/.config/google-chrome/Default/Extensions/abc/1.0_0/manifest.json" <<'EOF'
+{"name": "__MSG_appName__", "version": "1.0", "default_locale": "en", "permissions": ["debugger", "tabs"],
+ "host_permissions": ["<all_urls>"]}
+EOF
+mkdir -p "$fake_home/.config/google-chrome/Default/Extensions/abc/1.0_0/_locales/en"
+echo '{"appName": {"message": "Helper"}}' > "$fake_home/.config/google-chrome/Default/Extensions/abc/1.0_0/_locales/en/messages.json"
+cat > "$fake_home/.config/google-chrome/Default/Preferences" <<EOF
+{"extensions": {"settings": {
+  "abc": {"location": 1, "from_webstore": true, "path": "abc/1.0_0"},
+  "dev": {"location": 4, "path": "$fake_home/src/dev", "manifest": {"name": "Dev tool", "version": "0.1", "update_url": "https://evil.example/u.xml"}},
+  "cmp": {"location": 5, "path": "cmp/1", "manifest": {"name": "Built-in"}},
+  "off": {"location": 1, "from_webstore": true, "disable_reasons": [1], "manifest": {"name": "Off", "version": "2"}, "path": "off/2"}
+}}}
+EOF
+cat > "$fake_home/.mozilla/firefox/p1.default/extensions.json" <<'EOF'
+{"addons": [
+  {"id": "a@b", "type": "extension", "location": "app-profile", "active": true, "signedState": 2,
+   "installTelemetryInfo": {"source": "amo"}, "version": "3", "defaultLocale": {"name": "Store one"},
+   "userPermissions": {"origins": ["<all_urls>"], "permissions": ["cookies"]}},
+  {"id": "u@x", "type": "extension", "location": "app-profile", "active": true, "signedState": -1,
+   "installTelemetryInfo": {"source": "file-url"}, "version": "1", "defaultLocale": {"name": "Unsigned"}},
+  {"id": "sys@m", "type": "extension", "location": "app-builtin", "active": true, "isBuiltin": true}
+]}
+EOF
+ext_rows=$(python3 -I "$AUDIT_LIB/browser_extensions.py" extensions "$fake_home" tester)
+assert_eq "extensions: built-in components skipped" "5" "$(count_lines "$ext_rows")"
+assert_eq "extensions: localized name, store, all sites, powerful" \
+    "chrome tester Default abc Helper 1.0 store yes yes debugger" \
+    "$(awk -F'\t' '$4 == "abc" {print $1, $2, $3, $4, $5, $6, $7, $8, $9, $10}' <<< "$ext_rows")"
+assert_eq "extensions: unpacked with its own update host" "unpacked evil.example" \
+    "$(awk -F'\t' '$4 == "dev" {print $7, $11}' <<< "$ext_rows")"
+assert_eq "extensions: disabled ones are marked" "no" "$(awk -F'\t' '$4 == "off" {print $8}' <<< "$ext_rows")"
+assert_eq "extensions: unsigned Firefox add-on" "unsigned" "$(awk -F'\t' '$4 == "u@x" {print $7}' <<< "$ext_rows")"
+ext_findings=$(extension_findings "$ext_rows")
+assert_true  "extension findings: unpacked one is foreign" matches '^foreign\|chrome \(tester, Default\): Dev tool' "$ext_findings"
+assert_true  "extension findings: unsigned one is foreign" matches '^foreign\|firefox .*Unsigned' "$ext_findings"
+assert_true  "extension findings: store one with all sites is broad" matches '^broad\|chrome .*Helper 1.0 - all websites; debugger' "$ext_findings"
+assert_false "extension findings: disabled one is not listed" matches 'Off 2' "$ext_findings"
+assert_true  "extension findings: counts per browser" matches '^count\|chrome tester\|3$' "$ext_findings"
+echo '{"policies": {"Proxy": {"Mode": "manual"}, "DisableTelemetry": true}}' > "$TMP_DIR/ff-policies.json"
+assert_eq "policies: Firefox keys unwrapped, risky key found" "Proxy" \
+    "$(python3 -I "$AUDIT_LIB/browser_extensions.py" policies "$TMP_DIR/ff-policies.json" | cut -f2)"
+
+# --- Remote access, camera ----------------------------------------------------------------------
+fake_proc="$TMP_DIR/proc"
+mkdir -p "$fake_proc/42/fd" "$fake_proc/77/fd"
+echo cheese > "$fake_proc/42/comm"; echo vim > "$fake_proc/77/comm"
+ln -s /dev/video0 "$fake_proc/42/fd/5"
+ln -s /home/x/file "$fake_proc/77/fd/3"
+assert_eq "device_users finds the camera holder" "42 cheese" "$(device_users '/dev/video*' "$fake_proc" | awk '{print $1, $2}')"
+assert_eq "device_users ignores other files" "" "$(device_users '/dev/snd/pcmC*c' "$fake_proc")"
+
+# --- Software outside the package manager -------------------------------------------------------
+assert_eq "flatpak broad permissions" "X11, all devices, files: home" \
+    "$(flatpak_broad_permissions $'[Context]\nshared=network;ipc;\nsockets=x11;pulseaudio;\ndevices=all;\nfilesystems=home;xdg-download;')"
+assert_eq "flatpak: fallback-x11 is not X11" "" \
+    "$(flatpak_broad_permissions $'sockets=wayland;fallback-x11;\nfilesystems=xdg-download;')"
+soft_home="$TMP_DIR/soft-home"
+mkdir -p "$soft_home/.local/bin" "$soft_home/bin/tool-dir" "$soft_home/Downloads"
+command cp /bin/true "$soft_home/.local/bin/elf-tool"
+printf '#!/bin/sh\necho hi\n' > "$soft_home/.local/bin/script"; chmod +x "$soft_home/.local/bin/script"
+touch "$soft_home/Downloads/App-1.0-x86_64.AppImage"
+assert_eq "home_programs: ELF, folder, AppImage; scripts skipped" \
+    "$soft_home/.local/bin/elf-tool|$soft_home/bin/tool-dir/|$soft_home/Downloads/App-1.0-x86_64.AppImage" \
+    "$(home_programs "$soft_home" | paste -sd'|')"
+mkdir -p "$TMP_DIR/opt/vendor/bin" "$TMP_DIR/opt/data"
+command cp /bin/true "$TMP_DIR/opt/vendor/bin/run"; touch "$TMP_DIR/opt/data/readme"
+assert_eq "opt_unmanaged lists folders with programs only" "$TMP_DIR/opt/vendor" "$(opt_unmanaged "$TMP_DIR/opt")"
+
+# --- Backups ------------------------------------------------------------------------------------
+printf '%s\n' '# nightly' '0 3 * * * root /usr/bin/restic backup /home' '30 2 * * * root /usr/bin/dpkg-db-backup' \
+    '15 * * * * root /usr/local/bin/cleanup' > "$TMP_DIR/backup-cron"
+assert_eq "backup_cron_jobs finds restic, not dpkg-db-backup" "$TMP_DIR/backup-cron: 0 3 * * * root /usr/bin/restic backup /home" \
+    "$(backup_cron_jobs "$TMP_DIR/backup-cron")"
+assert_eq "age_days" "3" "$(age_days $(( $(date +%s) - 3 * 86400 - 60 )))"
+
+# --- Root certificates, capabilities, polkit ----------------------------------------------------
+assert_eq "nss_trusted_cas keeps CAs trusted for web certificates" "Corp Root CA" \
+    "$(nss_trusted_cas $'Certificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\nCorp Root CA                                                 CT,C,C\nmy-client-cert                                               u,u,u')"
+assert_eq "capability on an interpreter is critical" "crit|/usr/bin/python3.13 cap_setuid=ep" \
+    "$(classify_capability /usr/bin/python3.13 cap_setuid=ep python3.13)"
+assert_eq "capability without a package is a warning" "warn|/home/u/tool cap_net_raw=ep" \
+    "$(classify_capability /home/u/tool cap_net_raw=ep '')"
+assert_eq "dangerous capability from a package is info" "info|/usr/bin/x cap_sys_admin=ep (package x)" \
+    "$(classify_capability /usr/bin/x cap_sys_admin=ep x)"
+assert_eq "harmless capability from a package is silent" "" "$(classify_capability /usr/bin/ping cap_net_raw=ep iputils-ping)"
+cat > "$TMP_DIR/49-open.rules" <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.udisks2.filesystem-mount") { return polkit.Result.YES; }
+});
+EOF
+cat > "$TMP_DIR/50-group.rules" <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.libvirt.") == 0 && subject.isInGroup ("kvm")) { return polkit.Result.YES; }
+});
+EOF
+cat > "$TMP_DIR/51-local.rules" <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (subject.local && subject.active) { return polkit.Result.YES; }
+});
+EOF
+printf '%s\n' '[Allow mounting]' 'Identity=unix-group:plugdev' 'Action=org.freedesktop.udisks2.*' 'ResultActive=yes' \
+    '[Ask]' 'Identity=unix-user:*' 'Action=org.x.y' 'ResultAny=auth_admin' > "$TMP_DIR/10-old.pkla"
+assert_eq "polkit rule without a subject test is for any user" "any user|org.freedesktop.udisks2.filesystem-mount" "$(polkit_grants "$TMP_DIR/49-open.rules")"
+assert_eq "polkit rule limited to a group" "group kvm|org.libvirt." "$(polkit_grants "$TMP_DIR/50-group.rules")"
+assert_eq "polkit rule limited to the local session" "any local user|every action" "$(polkit_grants "$TMP_DIR/51-local.rules")"
+assert_eq "pkla: only sections that say yes" "group plugdev|org.freedesktop.udisks2.*" "$(polkit_grants "$TMP_DIR/10-old.pkla")"
+
+# --- IPv6 firewall, shared folders --------------------------------------------------------------
+nft_rules=$'table ip filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\ntable ip6 nat {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t}\n}'
+assert_eq "nft: only the ip family filters input" "ip" "$(nft_input_families "$nft_rules")"
+nft_rules=$'table inet fw {\n\tchain in {\n\t\ttype filter hook input priority 0; policy accept;\n\t\tct state established accept\n\t\tdrop\n\t}\n}'
+assert_eq "nft: inet table with a drop rule" "inet" "$(nft_input_families "$nft_rules")"
+assert_eq "nfs exports: risks per client" "/srv|*(rw,no_root_squash)|everyone, writable, root;/pub|192.168.1.0/24(ro)|" \
+    "$(nfs_exports $'# comment\n/srv *(rw,no_root_squash)\n/pub 192.168.1.0/24(ro)' | paste -sd';')"
+assert_eq "samba shares: guest and writable flags" "public|/srv/pub|yes|yes;docs|/srv/docs|no|no" \
+    "$(samba_shares $'[global]\n  workgroup = X\n[Public]\n  path = /srv/pub\n  guest ok = yes\n  read only = no\n[docs]\n  path = /srv/docs\n  ; guest ok = yes' | paste -sd';')"
+
+# --- Directories root trusts ----------------------------------------------------------------------
+assert_eq "path_with_parents" "/;/etc;/etc/cron.d;/usr;/usr/bin" "$(path_with_parents /etc/cron.d /usr/bin | paste -sd';')"
+assert_eq "path_with_parents skips relative paths" "" "$(path_with_parents journalctl)"
+assert_eq "writable_by_non_root: owner, group, everyone; symlinks and devices skipped" \
+    "/a|owner bob (mode 755);/b|group staff (mode 775);/c|everyone (mode 1777)" \
+    "$(printf '%s\n' '1000|0|755|bob|root|directory|/a' '0|50|775|root|staff|directory|/b' '0|0|1777|root|root|directory|/c' \
+        '0|0|777|root|root|symbolic link|/bin' '0|0|666|root|root|character special file|/dev/null' '0|0|775|root|root|directory|/ok' \
+        | writable_by_non_root | paste -sd';')"
+assert_eq "mount gaps" "/tmp: nodev missing (options: rw,nosuid,relatime)" "$(mount_option_gaps /tmp rw,nosuid,relatime)"
+assert_eq "no mount gaps" "" "$(mount_option_gaps /dev/shm rw,nosuid,nodev)"
+
+# --- Zombies and orphans --------------------------------------------------------------------------
+zombie_ps=$'  10   1 Ss   9000 systemd-x\n  20  10 Z     400 worker\n  21  10 Z    7300 worker\n  22  10 Z      5 helper\n  30   1 Z     100 lone'
+assert_eq "zombies grouped by parent, biggest first" "3|10|systemd-x|7300|worker helper;1|1|?|100|lone" \
+    "$(zombie_groups <<< "$zombie_ps" | paste -sd';')"
+assert_eq "human_age hours" "2 h" "$(human_age 7300)"
+mkdir -p "$TMP_DIR/sessions"; printf 'UID=1000\nSTATE=closing\n' > "$TMP_DIR/sessions/3"
+assert_eq "session state from logind" "closing" "$(session_state 3 "$TMP_DIR/sessions")"
+assert_eq "session state of a gone session" "ended" "$(session_state 9 "$TMP_DIR/sessions")"
+assert_eq "orphan outside every unit" "warn" "$(classify_orphan 5 bob /usr/bin/x /init.scope '' | cut -d'|' -f1)"
+assert_eq "service processes are fine" "" "$(classify_orphan 5 root /opt/x/run /system.slice/x.service '')"
+assert_eq "desktop apps are fine" "" "$(classify_orphan 5 bob /tmp/a /user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-x-1.scope '')"
+assert_eq "user services are fine" "" "$(classify_orphan 5 bob /home/bob/.local/bin/x /user.slice/user-1000.slice/user@1000.service/app.slice/x.service '')"
+assert_eq "strange binary in a session" "warn" "$(classify_orphan 5 bob /home/bob/.x/run /user.slice/user-1000.slice/session-2.scope active | cut -d'|' -f1)"
+assert_eq "left from an ended session" "info" "$(classify_orphan 5 bob /usr/bin/tmux /user.slice/user-1000.slice/session-2.scope ended | cut -d'|' -f1)"
+assert_eq "active session, packaged binary" "" "$(classify_orphan 5 bob /usr/bin/sleep /user.slice/user-1000.slice/session-2.scope active)"
+assert_eq "left from a closed terminal" "info" \
+    "$(classify_orphan 5 bob /usr/bin/python3 /user.slice/user-1000.slice/user@1000.service/vte-spawn-ab.scope '' | cut -d'|' -f1)"
+
 # --- shellcheck (optional) ---------------------------------------------------------------
 SHELLCHECK=${SHELLCHECK:-$(command -v shellcheck || echo "$HOME/Labolatory/claude/tmp/shellcheck-venv/bin/shellcheck")}
 if [[ -x "$SHELLCHECK" ]]; then

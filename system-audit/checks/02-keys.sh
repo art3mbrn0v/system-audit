@@ -151,11 +151,72 @@ audit_ssh_certificates() {
     log_pass "Audited ${#certs[@]} OpenSSH certificate(s)."
 }
 
+# local_root_cas: root certificates added to the system trust store beyond the distribution's
+# bundle: files in /usr/local/share/ca-certificates (Debian) or the anchors folder (Fedora), and
+# entries of /etc/ca-certificates.conf outside the Mozilla bundle that packages added
+local_root_cas() {
+    find /usr/local/share/ca-certificates /etc/pki/ca-trust/source/anchors -type f \
+        \( -name '*.crt' -o -name '*.pem' -o -name '*.cer' \) 2>/dev/null | sort
+    awk '!/^[[:space:]]*(#|!|$)/ && $0 !~ /^mozilla\// {print "/usr/share/ca-certificates/" $0}' \
+        /etc/ca-certificates.conf 2>/dev/null
+    return 0
+}
+
+# nss_trusted_cas CERTUTIL_LIST: nicknames that `certutil -L` marks as trusted to issue web
+# certificates ("C" or "T" in the SSL field), i.e. root certificates a user or a program added
+nss_trusted_cas() {
+    awk 'NF >= 2 && $NF ~ /^[a-zA-Z]*,[a-zA-Z]*,[a-zA-Z]*$/ {
+            split($NF, t, ","); if (t[1] !~ /[CT]/) next
+            nick = $0; sub(/[[:space:]]+[^[:space:]]+[[:space:]]*$/, "", nick); print nick
+        }' <<< "$1"
+}
+
+audit_trusted_roots() {
+    subsection "Root Certificates Added to the Trust Store"
+    local cert subject added=()
+    while read -r cert; do
+        [[ -f "$cert" ]] || continue
+        subject=$(openssl x509 -noout -subject -enddate -in "$cert" 2>/dev/null | sed -E 's/^subject= ?//; s/^notAfter=/expires /' | paste -sd',' | sed 's/,/, /')
+        added+=("${cert}: ${subject:-unreadable}")
+    done < <(local_root_cas)
+
+    # Browsers keep their own store: Chrome uses ~/.pki/nssdb, Firefox the profile's cert9.db.
+    # certutil runs as the owner, so root never writes into a user's database.
+    local user uid home shell db list nick
+    if have certutil; then
+        while IFS=: read -r user uid home shell; do
+            [[ "$uid" -ge 1000 ]] || continue
+            for db in "$home/.pki/nssdb" "$home"/.mozilla/firefox/*/; do
+                db=${db%/}
+                [[ -f "$db/cert9.db" ]] || continue
+                if [[ "$(id -un)" == "$user" ]]; then
+                    list=$(certutil -L -d "sql:$db" 2>/dev/null)
+                else
+                    list=$(runuser -u "$user" -- certutil -L -d "sql:$db" 2>/dev/null)
+                fi
+                while read -r nick; do
+                    [[ -n "$nick" ]] && added+=("${db} (${user}): ${nick}")
+                done < <(nss_trusted_cas "$list")
+            done
+        done < <(human_accounts)
+    fi
+
+    if [[ ${#added[@]} -gt 0 ]]; then
+        log_info --fix "remove the ones you do not know: rm the file, then update-ca-certificates --fresh; browsers: Settings > Privacy and security > Manage certificates" \
+            "Root certificates added on this machine (whoever holds their key can read your HTTPS traffic: fine for your company, VPN or antivirus, alarming otherwise):" "${added[@]}"
+    else
+        log_pass "No root certificates were added to the system trust store or the browsers."
+    fi
+    have certutil || note "certutil (libnss3-tools) is not installed: certificates added inside Chrome and Firefox are not checked."
+    return 0
+}
+
 section_keys_and_certs() {
     audit_minikube
     audit_ssh_private_keys
     audit_tls_certificates
     audit_ssh_certificates
+    audit_trusted_roots
 }
 
 register_section keys "SSH Keys, Minikube & TLS/SSH Certificates" section_keys_and_certs "Keys & certificates"

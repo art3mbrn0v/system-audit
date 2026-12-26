@@ -35,7 +35,20 @@ invoking_home() { [[ -n "${SUDO_USER:-}" ]] && getent passwd "$SUDO_USER" | cut 
 # Account lists as "name:uid:home:shell" lines (passwd fields never contain ':')
 all_accounts()   { awk -F: '{print $1":"$3":"$6":"$7}' /etc/passwd; }
 # root and regular users (UID >= 1000, without 'nobody')
-human_accounts() { awk -F: '$3 == 0 || ($3 >= 1000 && $3 != 65534) {print $1":"$3":"$6":"$7}' /etc/passwd; }
+# human_accounts: "user:uid:home:shell" for root and people (UID_MIN..UID_MAX of login.defs;
+# Debian gives package accounts such as libvirt-qemu numbers from 60001 to 64999)
+human_accounts() {
+    local min max
+    min=$(awk '$1 == "UID_MIN" {print $2; exit}' /etc/login.defs 2>/dev/null)
+    max=$(awk '$1 == "UID_MAX" {print $2; exit}' /etc/login.defs 2>/dev/null)
+    awk -F: -v min="${min:-1000}" -v max="${max:-60000}" \
+        '$3 == 0 || ($3 >= min && $3 <= max) {print $1":"$3":"$6":"$7}' /etc/passwd
+}
+# in_user_namespace: running as a mapped root (unshare -r, rootless containers), where files of
+# the real root show up as owned by "nobody" and ownership checks would all fail
+in_user_namespace() {
+    [[ "$(awk '{print $1, $2, $3; exit}' /proc/self/uid_map 2>/dev/null)" != "0 0 4294967295" ]]
+}
 has_login_shell() { [[ ! "$1" =~ (nologin|false|sync|halt|shutdown|null)$ ]]; }
 user_is_admin() {
     local groups_re=' (sudo|wheel|admin) '

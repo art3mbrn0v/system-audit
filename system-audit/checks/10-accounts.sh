@@ -389,6 +389,71 @@ audit_pam() {
     [[ -n "$foreign" ]] && log_crit "PAM loads modules from temporary/user directories:" "$foreign"
 }
 
+# polkit_grants FILE: what a polkit rule file allows without a password, one
+# "who|actions" line per grant. JavaScript rules (.rules) count when they return
+# polkit.Result.YES; who is the groups and users the rule tests, or "any user" when it tests
+# none. Old .pkla files count when a Result* key is "yes".
+polkit_grants() {
+    local file=$1
+    case "$file" in
+        *.rules)
+            grep -q 'polkit\.Result\.YES' "$file" 2>/dev/null || return 0
+            local who actions
+            who=$(grep -oE 'isInGroup[[:space:]]*\([[:space:]]*"[^"]+"|subject\.user[[:space:]]*[!=]==?[[:space:]]*"[^"]+"' "$file" \
+                | sed -E 's/isInGroup[[:space:]]*\([[:space:]]*"([^"]+)"/group \1/; s/subject\.user[[:space:]]*[!=]==?[[:space:]]*"([^"]+)"/user \1/' \
+                | sort -u | paste -sd',' | sed 's/,/, /g')
+            # A rule limited to the active local session still needs someone at the keyboard
+            [[ -z "$who" ]] && grep -qE 'subject\.(local|active)' "$file" && who="any local user"
+            actions=$(grep -oE 'action\.id[[:space:]]*===?[[:space:]]*"[^"]+"|action\.id\.indexOf\("[^"]+"\)|"org\.[a-zA-Z0-9.-]+"' "$file" \
+                | grep -oE '"[^"]+"' | tr -d '"' | sort -u | paste -sd',' | sed 's/,/, /g')
+            echo "${who:-any user}|${actions:-every action}"
+            ;;
+        *.pkla)
+            awk -F= '
+                /^\[/ { if (yes) print (id ? id : "any user") "|" (act ? act : "every action"); id = ""; act = ""; yes = 0; next }
+                $1 == "Identity" { id = $2; gsub(/unix-group:/, "group ", id); gsub(/unix-user:/, "user ", id) }
+                $1 == "Action" { act = $2 }
+                $1 ~ /^Result(Any|Inactive|Active)$/ && $2 ~ /^yes$/ { yes = 1 }
+                END { if (yes) print (id ? id : "any user") "|" (act ? act : "every action") }' "$file" 2>/dev/null
+            ;;
+    esac
+}
+
+audit_polkit() {
+    subsection "Polkit Rules: Admin Actions Allowed Without a Password"
+    local files=() f who actions broad=() granted=() checked=0
+    for f in /etc/polkit-1/rules.d/*.rules /usr/share/polkit-1/rules.d/*.rules \
+             /etc/polkit-1/localauthority/*/*.pkla /var/lib/polkit-1/localauthority/*/*.pkla; do
+        [[ -f "$f" ]] || continue
+        # Rules a package ships are reviewed by the distribution
+        [[ "$f" == /usr/share/* && -n "$(pkg_owner "$f")" ]] && continue
+        files+=("$f")
+    done
+    local unreadable=false
+    if [[ -d /etc/polkit-1/rules.d && ! -r /etc/polkit-1/rules.d ]]; then
+        unreadable=true
+        note "/etc/polkit-1/rules.d is readable by root only: local polkit rules are not checked."
+    fi
+    for f in "${files[@]}"; do
+        checked=$((checked + 1))
+        while IFS='|' read -r who actions; do
+            [[ -n "$who" ]] || continue
+            if [[ "$who" == "any user" ]]; then
+                broad+=("${f}: ${actions}")
+            else
+                granted+=("${f}: ${who} -> ${actions}")
+            fi
+        done < <(polkit_grants "$f")
+    done
+    [[ ${#broad[@]} -gt 0 ]] && log_warn --fix "delete the rule or add a condition such as subject.isInGroup(\"sudo\")" \
+        "Polkit rules let ANY user perform admin actions without a password:" "${broad[@]}"
+    [[ ${#granted[@]} -gt 0 ]] && log_info "Local polkit rules let these users and groups perform admin actions without a password:" "${granted[@]}"
+    if [[ ${#broad[@]} -eq 0 && ${#granted[@]} -eq 0 && "$unreadable" == false ]]; then
+        log_pass "No local polkit rule skips the password for admin actions (${checked} local rule file(s))."
+    fi
+    return 0
+}
+
 section_accounts() {
     audit_passwd_entries
     audit_groups
@@ -396,6 +461,7 @@ section_accounts() {
     audit_shadow_passwords
     audit_login_defs
     audit_sudoers
+    audit_polkit
     audit_pam
 }
 

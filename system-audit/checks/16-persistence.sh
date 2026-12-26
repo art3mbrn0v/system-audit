@@ -32,7 +32,7 @@ section_persistence() {
     done < <(find /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly /etc/cron.monthly -type f 2>/dev/null; [[ -f /etc/crontab ]] && echo /etc/crontab)
 
     subsection "Systemd Timers"
-    local timer unit exec_path from_tmp=() writable=()
+    local timer unit exec_path from_tmp=()
     if have systemctl; then
         systemctl list-timers --no-pager --no-legend 2>/dev/null | awk -v a="$G_ARROW" '{print $(NF-1), a, $NF}' | head -n 15 | sed 's/^/  /'
         # The command a timer runs lives in the unit it activates
@@ -40,11 +40,8 @@ section_persistence() {
             unit=$(systemctl show -P Unit "$timer" 2>/dev/null)
             [[ -n "$unit" ]] || continue
             while read -r exec_path; do
-                if [[ "$exec_path" =~ ^(/tmp|/dev/shm|/var/tmp)/ ]]; then
-                    from_tmp+=("${timer}: ${exec_path}")
-                elif [[ -f "$exec_path" ]] && mode_has "$(file_mode "$exec_path")" 022; then
-                    writable+=("${timer}: ${exec_path} (mode $(file_mode "$exec_path"))")
-                fi
+                # Programs that other users can change are in the Filesystem section
+                [[ "$exec_path" =~ ^(/tmp|/dev/shm|/var/tmp)/ ]] && from_tmp+=("${timer}: ${exec_path}")
             done < <(systemctl show -P ExecStart "$unit" 2>/dev/null | grep -oE 'path=[^ ;]+' | cut -d= -f2)
         done < <(systemctl list-units --type=timer --all --no-legend --plain 2>/dev/null | awk '{print $1}')
     fi
@@ -58,8 +55,7 @@ section_persistence() {
     [[ ${#foreign[@]} -gt 0 ]] && log_crit "Cron jobs with download/decode/reverse-shell patterns:" "${foreign[@]}"
     [[ ${#package_owned[@]} -gt 0 ]] && log_warn "Package-owned cron files match a suspicious pattern (verify with debsums -c):" "${package_owned[@]}"
     [[ ${#from_tmp[@]} -gt 0 ]] && log_crit "systemd timers execute programs from temporary directories:" "${from_tmp[@]}"
-    [[ ${#writable[@]} -gt 0 ]] && log_warn "systemd timers execute group/world-writable programs:" "${writable[@]}"
-    if [[ ${#foreign[@]} -eq 0 && ${#package_owned[@]} -eq 0 && ${#from_tmp[@]} -eq 0 && ${#writable[@]} -eq 0 ]]; then
+    if [[ ${#foreign[@]} -eq 0 && ${#package_owned[@]} -eq 0 && ${#from_tmp[@]} -eq 0 ]]; then
         log_pass "No suspicious cron jobs or systemd timers."
     fi
     audit_service_persistence "$suspicious_re"

@@ -52,7 +52,123 @@ audit_firewall() {
     else
         log_crit --fix "apt install ufw && ufw default deny incoming && ufw enable" \
             "NO ACTIVE FIREWALL: nothing filters inbound connections to this host."
+        return 0
     fi
+
+    # IPv6 has no NAT: a global address is reachable from the whole internet unless the router
+    # or this host filters it. Unique local addresses (fc00::/7) are not routed on the internet.
+    local v6 covered=false
+    v6=$(ip -6 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | grep -viE '^f[cd]' | head -n 2 | paste -sd' ')
+    [[ -n "$v6" ]] || return 0
+    if [[ "${filtering[*]}" == *"ufw active"* ]] && grep -qsE '^IPV6=yes' /etc/default/ufw; then covered=true; fi
+    [[ "${filtering[*]}" == *firewalld* ]] && covered=true
+    if have nft && matches '^(inet|ip6)$' "$(nft_input_families "$(nft list ruleset 2>/dev/null)")"; then covered=true; fi
+    if have ip6tables; then
+        local chain6
+        chain6=$(ip6tables -S INPUT 2>/dev/null)
+        if [[ "$(awk '$1 == "-P" {print $3; exit}' <<< "$chain6")" == DROP ]] || matches '-j (DROP|REJECT)' "$chain6"; then covered=true; fi
+    fi
+    if [[ "$covered" == true ]]; then
+        log_pass "IPv6 inbound traffic is filtered as well (global address ${v6})."
+    else
+        log_warn --fix "ufw: set IPV6=yes in /etc/default/ufw, then ufw reload; nftables: use an 'inet' table for the input chain" \
+            "The firewall filters IPv4 only, but this host has a global IPv6 address (${v6}): IPv6 connections reach its services unfiltered unless the router blocks them."
+    fi
+}
+
+# nft_input_families RULESET: address families (ip, ip6, inet) of tables whose input chain drops
+nft_input_families() {
+    awk '
+        /^table /                     { fam = $2; next }
+        /^[[:space:]]*chain [^ ]+ \{/ { in_chain = 1; input = 0; next }
+        in_chain && /hook input/      { input = 1; if (/policy drop/) f[fam] = 1; next }
+        in_chain && /^[[:space:]]*\}/ { in_chain = 0; input = 0; next }
+        in_chain && input && /(^|[[:space:]])(drop|reject)([[:space:];]|$)/ { f[fam] = 1 }
+        END { for (k in f) print k }' <<< "$1"
+}
+
+# nfs_exports EXPORTS_TEXT: "path|client(options)|risk" per export; risk lists "everyone"
+# (exported to any host), "writable" and "root" (no_root_squash: remote root is root here)
+nfs_exports() {
+    awk '
+        !/^[[:space:]]*(#|$)/ {
+            path = $1
+            if (NF == 1) { print path "|*|everyone, writable?"; next }
+            for (i = 2; i <= NF; i++) {
+                c = $i; host = c; sub(/\(.*/, "", host); opts = ""
+                if (match(c, /\(.*\)/)) opts = substr(c, RSTART + 1, RLENGTH - 2)
+                risk = ""
+                if (host == "*" || host == "") risk = "everyone"
+                if (opts ~ /(^|,)rw(,|$)/) risk = risk (risk ? ", " : "") "writable"
+                if (opts ~ /no_root_squash/) risk = risk (risk ? ", " : "") "root"
+                print path "|" c "|" risk
+            }
+        }' <<< "$1"
+}
+
+# samba_shares SMB_CONF_TEXT: "share|path|guest|writable" for every share section
+samba_shares() {
+    awk '
+        function flush() { if (name != "" && name !~ /^(global|printers|print\$)$/) print name "|" path "|" guest "|" rw }
+        /^[[:space:]]*[#;]/ { next }
+        /^[[:space:]]*\[/ { flush(); name = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", name); name = tolower(name); path = ""; guest = "no"; rw = "no"; next }
+        {
+            line = tolower($0); split(line, kv, "="); k = kv[1]; v = kv[2]
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if (k == "path") { path = $0; sub(/^[^=]*=[[:space:]]*/, "", path) }
+            else if ((k == "guest ok" || k == "public") && v ~ /^(yes|true|1)$/) guest = "yes"
+            else if ((k == "writable" || k == "writeable" || k == "write ok") && v ~ /^(yes|true|1)$/) rw = "yes"
+            else if (k == "read only" && v ~ /^(no|false|0)$/) rw = "yes"
+        }
+        END { flush() }' <<< "$1"
+}
+
+audit_shares() {
+    local exports smb=""
+    exports=$(cat /etc/exports /etc/exports.d/*.exports 2>/dev/null)
+    [[ -f /etc/samba/smb.conf ]] && smb=$(cat /etc/samba/smb.conf 2>/dev/null)
+    local usershares
+    usershares=$(find /var/lib/samba/usershares -maxdepth 1 -type f 2>/dev/null)
+    [[ -n "$(grep -vE '^[[:space:]]*(#|$)' <<< "$exports")" || -n "$smb" || -n "$usershares" ]] || return 0
+    subsection "Shared Folders (NFS exports, Samba)"
+
+    local path client risk bad=() listed=()
+    while IFS='|' read -r path client risk; do
+        [[ -n "$path" ]] || continue
+        if [[ "$risk" == *everyone* && "$risk" == *writable* || "$risk" == *root* ]]; then
+            bad+=("NFS ${path} -> ${client} (${risk})")
+        else
+            listed+=("NFS ${path} -> ${client}${risk:+ (${risk})}")
+        fi
+    done < <(nfs_exports "$exports")
+
+    local name share_path guest rw f
+    while IFS='|' read -r name share_path guest rw; do
+        [[ -n "$name" ]] || continue
+        if [[ "$guest" == yes && "$rw" == yes ]]; then
+            bad+=("Samba [${name}] ${share_path}: guests can write")
+        else
+            listed+=("Samba [${name}] ${share_path}$([[ "$guest" == yes ]] && echo ": open to guests")$([[ "$rw" == yes ]] && echo ", writable")")
+        fi
+    done < <(samba_shares "$smb")
+    for f in $usershares; do
+        if grep -qs '^guest_ok=y' "$f"; then
+            listed+=("Samba user share ${f##*/} ($(grep -s '^path=' "$f" | cut -d= -f2-)): open to guests")
+        else
+            listed+=("Samba user share ${f##*/} ($(grep -s '^path=' "$f" | cut -d= -f2-))")
+        fi
+    done
+
+    local running=""
+    if systemd_reachable; then
+        unit_active nfs-server && running+=" nfs-server"
+        unit_active smbd && running+=" smbd"
+    fi
+    [[ ${#bad[@]} -gt 0 ]] && log_warn --fix "limit exports to your network (192.168.1.0/24(ro,root_squash)); Samba: guest ok = no or read only = yes" \
+        "Shared folders anyone on the network can change, or where a remote root is root here:" "${bad[@]}"
+    [[ ${#listed[@]} -gt 0 ]] && log_info "Shared folders configured on this host (${running:+running:${running}}${running:-the sharing service is not running}):" "${listed[@]}"
+    [[ ${#bad[@]} -eq 0 ]] && log_pass "No shared folder is writable by everyone or exports root rights."
+    return 0
 }
 
 audit_listening_sockets() {
@@ -293,6 +409,7 @@ section_network() {
     audit_established_connections
     audit_vpn
     audit_databases
+    audit_shares
 }
 
 register_section network "Network Security: Firewall, Listening Ports, Databases & VPN" section_network "Network & firewall"

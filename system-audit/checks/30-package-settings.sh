@@ -209,9 +209,14 @@ audit_docker_daemon() {
         local biggest total
         biggest=$(find /var/lib/docker/containers -maxdepth 2 -name '*-json.log' -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 3)
         total=$(awk '{s += $1} END {print s + 0}' <<< "$biggest")
-        local details=()
+        # Name the containers: the folder name is the full container ID
+        local details=() names="" id name
+        [[ -n "$biggest" ]] && have docker && names=$(timeout 10 docker ps -a --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)
         while read -r size path; do
-            [[ -n "$path" ]] && details+=("$(human_size "$size")  ${path}")
+            [[ -n "$path" ]] || continue
+            id=${path%/*}; id=${id##*/}
+            name=$(awk -v id="$id" '$1 == id {print $2; exit}' <<< "$names")
+            details+=("$(human_size "$size")  ${name:+container ${name}: }${path}")
         done <<< "$biggest"
         local msg="Container logs are never rotated (log driver json-file without max-size): a chatty container fills the disk. Applies to containers created after the change."
         local fix='add to daemon.json: "log-opts": {"max-size": "10m", "max-file": "3"}, then systemctl restart docker and recreate the containers'
